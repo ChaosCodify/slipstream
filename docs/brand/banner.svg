@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1168" height="388" viewBox="0 0 1168 388">
+  <rect width="1168" height="388" fill="#0e1016"/>
+  <rect x="88" y="116" width="160" height="34" rx="17" fill="#ff7030"/>
+  <rect x="88" y="178" width="160" height="34" rx="17" fill="#ff8a3c"/>
+  <rect x="88" y="240" width="160" height="34" rx="17" fill="#ffa765"/>
+  <g font-family="Segoe UI Semibold, Segoe UI, Arial, sans-serif">
+    <text x="336" y="196" fill="#ffffff" font-size="112" font-weight="700" letter-spacing="-3">Slipstream</text>
+    <text x="339" y="258" fill="#c9cdd9" font-size="33" font-weight="400">Play games. Max performance. Close the junk</text>
+    <text x="339" y="310" fill="#7d8294" font-size="25" font-weight="400">Windows only · No anti-cheat interference · No telemetry</text>
+  </g>
+</svg>
