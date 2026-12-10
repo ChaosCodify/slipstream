@@ -60,9 +60,6 @@ if you don't believe me.
 
 ## Screenshots
 
-Every shot uses the built-in orange theme, at the window's real size of
-1100×760.
-
 ### Basic — one click
 
 ![Basic screen, idle: a full-width Boost bar and the game library](docs/screenshots/01-basic-idle.png)
