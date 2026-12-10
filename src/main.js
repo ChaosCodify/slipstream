@@ -62,6 +62,7 @@ let status = {
   running: [],
   boosted: false,
   closed_processes: [],
+  basic_active: false,
 };
 
 // ---------- themes ----------
@@ -122,6 +123,9 @@ document.querySelectorAll(".tab").forEach((tab) => {
     tab.setAttribute("aria-selected", "true");
     document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
     document.getElementById(`panel-${tab.dataset.tab}`).classList.add("active");
+    // Detection is on-demand: re-check only when the user actually looks at
+    // the Games tab (never from a background timer).
+    if (tab.dataset.tab === "games") refreshDetect().catch(() => {});
   });
 });
 
@@ -136,6 +140,9 @@ document.querySelectorAll(".sub-tab").forEach((tab) => {
     tab.setAttribute("aria-selected", "true");
     document.querySelectorAll(".sub-panel").forEach((p) => p.classList.remove("active"));
     document.getElementById(`sub-${tab.dataset.sub}`).classList.add("active");
+    // Current system state lives in "Changes Windows" and runs its read-only
+    // probes only when that group is opened.
+    if (tab.dataset.sub === "windows") refreshCurrentState().catch(() => {});
   });
 });
 
@@ -144,6 +151,7 @@ let uiMode = "basic";
 let basicDetected = [];
 let basicSelected = null; // exe_path of the game chosen for the Run button
 let basicRunning = false; // a boost is active (mirrors basic_active in Rust)
+let homeSig = null; // signature of the last rendered home list (skip no-op re-renders)
 let basicBoostWasRunning = false; // boosted exe was detected running at boost time
 let basicAskDone = new Set(); // exes the user answered Yes/No to this session
 
@@ -206,6 +214,9 @@ document.getElementById("gameAskNo").addEventListener("click", () => {
 
 function applyMode() {
   const basic = uiMode === "basic";
+  // Drives the shell layout: Basic has no nav rail and lets the panel take the
+  // full width, including in storefront themes whose .tabs is a left rail.
+  document.body.dataset.mode = basic ? "basic" : "advanced";
   document.querySelectorAll(".mode-btn").forEach((b) => {
     const on = b.dataset.mode === uiMode;
     b.classList.toggle("active", on);
@@ -213,6 +224,12 @@ function applyMode() {
   });
   const tabs = document.querySelector(".tabs");
   if (tabs) tabs.style.display = basic ? "none" : "";
+  // The switch itself is optional: pick a mode once, hide the switch, and the
+  // other mode stays reachable from Settings → Look.
+  const modeSwitch = document.getElementById("modeSwitch");
+  if (modeSwitch) modeSwitch.hidden = !!store.settings.hide_mode_switch;
+  const showSwitch = document.getElementById("toggleModeSwitch");
+  if (showSwitch) showSwitch.checked = !store.settings.hide_mode_switch;
   const home = document.getElementById("panel-home");
   document.querySelectorAll(".panel").forEach((p) => {
     if (p.id !== "panel-home") p.classList.remove("active");
@@ -228,7 +245,7 @@ function applyMode() {
   }
   // Keep the two standby-RAM switches (Basic Run + Advanced boost) in sync —
   // they both control the same setting.
-  const purgeOn = store.settings.purge_standby === undefined ? true : !!store.settings.purge_standby;
+  const purgeOn = !!store.settings.purge_standby;
   document.getElementById("togglePurgeStandby").checked = purgeOn;
   document.getElementById("togglePurgeAuto").checked = purgeOn;
   renderHome();
@@ -293,10 +310,18 @@ function renderHome() {
   const title = document.getElementById("homeGamesTitle");
   const hint = document.getElementById("homeGamesHint");
   const statusEl = document.getElementById("basicStatus");
+  const stateTag = document.getElementById("basicStateTag");
+  const runSub = document.getElementById("basicRunSub");
 
   runBtn.classList.toggle("boosting", basicRunning);
   runIcon.textContent = basicRunning ? "■" : "▶";
-  runLabel.textContent = basicRunning ? "Stop" : "Run";
+  runLabel.textContent = basicRunning ? "Stop" : "Boost";
+  runSub.textContent = basicRunning
+    ? "Click to put everything back"
+    : "Boost this PC now";
+  stateTag.textContent = basicRunning ? "Boosting" : "Idle";
+  stateTag.classList.toggle("on", basicRunning);
+  renderHomeEffects();
 
   if (basicRunning) {
     statusEl.hidden = false;
@@ -317,6 +342,17 @@ function renderHome() {
     ...basicDetected.map((g) => ({ ...g, running: true })),
     ...library.map((g) => ({ name: g.name, exe_path: g.exe_path, running: false })),
   ];
+
+  // This runs from a 2s poller. Rebuilding the list (and re-resolving every
+  // icon) when nothing visible changed is pure busy work, so bail out unless
+  // the set of games / selection / boost state actually differs.
+  const sig = JSON.stringify([
+    basicRunning,
+    basicSelected,
+    all.map((g) => [g.exe_path.toLowerCase(), g.name, !!g.running]),
+  ]);
+  if (sig === homeSig) return;
+  homeSig = sig;
 
   list.innerHTML = "";
   if (!all.length) {
@@ -351,6 +387,34 @@ function renderHome() {
   loadHomeIcons();
 }
 
+// "What Boost will do", read from the saved settings so the Basic screen never
+// promises a tweak that is switched off.
+function renderHomeEffects() {
+  const el = document.getElementById("basicEffects");
+  if (!el) return;
+  const s = store.settings || {};
+  const items = [];
+  if (s.safe_mode) {
+    items.push("Safe mode — only the power plan and background apps are touched");
+  } else if (s.boost_power_plan) {
+    items.push("Switches Windows to the High performance power plan");
+  }
+  if (s.close_background) {
+    const n = (s.blocklist || []).length;
+    items.push(
+      n
+        ? `Closes ${n} background app${n === 1 ? "" : "s"} while you play`
+        : "Closes background apps — add some in Settings"
+    );
+  }
+  if (s.purge_standby) items.push("Frees standby RAM once, at the start");
+  if (!items.length) {
+    items.push("Nothing extra is on right now — Boost just watches for games");
+  }
+  const html = items.map((t) => `<li>${escapeHtml(t)}</li>`).join("");
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
 function loadHomeIcons() {
   document.querySelectorAll(".hg-icon img[data-exe]").forEach((img) => {
     const exe = img.dataset.exe;
@@ -371,35 +435,58 @@ function loadHomeIcons() {
   });
 }
 
-document.getElementById("basicRunBtn").addEventListener("click", async () => {
-  const flip = (running) => {
-    basicRunning = running;
-    if (!running) basicBoostWasRunning = false;
-    renderHome();
-  };
+// Escape hatch from the Basic screen: open the full UI on its Settings tab, even
+// when the top-bar mode switch is hidden.
+document.getElementById("basicSettingsBtn").addEventListener("click", async () => {
+  const tab = document.querySelector('.tab[data-tab="settings"]');
+  if (tab) tab.click();
+  await setMode("advanced");
+});
+
+// ---------- one manual boost, two screens ----------
+// Basic's big button and the Games strip drive the same Rust session
+// (`start_basic_boost` / `stop_basic_boost`), so whichever screen you are on,
+// the boost state and the button agree.
+function setBoostRunning(running) {
+  basicRunning = running;
+  if (!running) basicBoostWasRunning = false;
+  renderHome();
+  renderBoostStrip();
+}
+
+function pickBoostTarget() {
+  if (uiMode === "basic") {
+    return (
+      basicDetected.find((g) => g.exe_path.toLowerCase() === basicSelected) ||
+      basicDetected[0] ||
+      (store.games || []).find((g) => g.exe_path.toLowerCase() === basicSelected) ||
+      null
+    );
+  }
+  // Advanced has no "selected" game concept; prefer a watched game the backend
+  // already sees running, and fall back to a generic boost.
+  const ids = status.running || [];
+  return (store.games || []).find((g) => ids.includes(g.id)) || null;
+}
+
+async function toggleManualBoost() {
   try {
     if (basicRunning) {
       // Optimistic: flip the button before the backend finishes restoring.
-      flip(false);
+      setBoostRunning(false);
       await invoke("stop_basic_boost");
       hideAskToast();
     } else {
-      // Run boosts regardless of detection (Razer-Cortex style). Pass the
-      // selected/detected game's exe when available so fso targeting + high
-      // priority hit the right process; otherwise boost generically.
-      const game =
-        basicDetected.find((g) => g.exe_path.toLowerCase() === basicSelected) ||
-        basicDetected[0] ||
-        (store.games || []).find((g) => g.exe_path.toLowerCase() === basicSelected) ||
-        null;
+      const game = pickBoostTarget();
       if (game && !basicSelected) basicSelected = game.exe_path.toLowerCase();
-      // Only auto-stop when boosting a game that was running when we started.
-      // A generic boost (nothing detected) stays until the user clicks Stop.
-      basicBoostWasRunning = !!game && basicDetected.some(
-        (g) => g.exe_path.toLowerCase() === basicSelected.toLowerCase()
-      );
+      // Only auto-stop when boosting a game that was detected running when we
+      // started. A generic boost stays until the user clicks Stop.
+      basicBoostWasRunning =
+        uiMode === "basic" &&
+        !!game &&
+        basicDetected.some((g) => g.exe_path.toLowerCase() === basicSelected.toLowerCase());
       // Optimistic: flip the button immediately, then engage the backend.
-      flip(true);
+      setBoostRunning(true);
       await invoke("start_basic_boost", { exePath: game ? game.exe_path : null });
       hideAskToast();
     }
@@ -410,10 +497,38 @@ document.getElementById("basicRunBtn").addEventListener("click", async () => {
       renderGames();
     }
   } catch (e) {
-    jslog("error", `basic run/stop failed: ${e}`);
-    flip(false);
+    jslog("error", `boost toggle failed: ${e}`);
+    setBoostRunning(false);
   }
-});
+}
+
+document.getElementById("basicRunBtn").addEventListener("click", toggleManualBoost);
+document.getElementById("boostStripBtn").addEventListener("click", toggleManualBoost);
+
+function renderBoostStrip() {
+  const strip = document.getElementById("boostStrip");
+  if (!strip) return;
+  const title = document.getElementById("boostStripTitle");
+  const sub = document.getElementById("boostStripSub");
+  const btn = document.getElementById("boostStripBtn");
+  strip.classList.toggle("boosting", basicRunning);
+  if (basicRunning) {
+    const closed = status.closed_processes || [];
+    title.textContent = "Boosting";
+    sub.textContent = closed.length
+      ? `Reverts on Stop · closed: ${closed.join(", ")}`
+      : "Reverts on Stop: power plan, priority and Windows tweaks.";
+    btn.textContent = "Stop boost";
+    btn.classList.remove("primary");
+  } else {
+    title.textContent = "Not boosting";
+    sub.textContent = status.boosted
+      ? "A watched game is boosting. Boost now replaces it with a manual boost you stop yourself."
+      : "Boost now applies your settings immediately — no need to wait for a watched game.";
+    btn.textContent = "Boost now";
+    btn.classList.add("primary");
+  }
+}
 
 document.getElementById("homeRescanBtn").addEventListener("click", () => {
   refreshHome().catch((e) => jslog("error", `home rescan failed: ${e}`));
@@ -428,7 +543,9 @@ function setStatus() {
 
   const strip = document.getElementById("actionStrip");
   const stripText = document.getElementById("actionStripText");
-  if (status.boosted) {
+  // While a manual boost is on, #boostStrip already reports it and carries the
+  // Stop button — don't stack two "active" bars.
+  if (status.boosted && !basicRunning) {
     strip.hidden = false;
     const closed = status.closed_processes || [];
     stripText.textContent =
@@ -439,6 +556,7 @@ function setStatus() {
   } else {
     strip.hidden = true;
   }
+  renderBoostStrip();
 }
 
 // ---------- window controls ----------
@@ -1107,8 +1225,23 @@ document.getElementById("saveSettingsBtn").addEventListener("click", async () =>
 });
 
 // Basic mode: keep the standby-RAM toggle in sync immediately (no Save press).
+// The same setting also lives in Settings → Safe (#togglePurgeAuto); the two
+// controls mirror each other so they can never disagree.
 document.getElementById("togglePurgeStandby").addEventListener("change", async () => {
-  store.settings.purge_standby = document.getElementById("togglePurgeStandby").checked;
+  const on = document.getElementById("togglePurgeStandby").checked;
+  document.getElementById("togglePurgeAuto").checked = on;
+  store.settings.purge_standby = on;
+  try {
+    store = await invoke("save_settings", { settings: store.settings });
+  } catch (e) {
+    jslog("error", `save purge toggle failed: ${e}`);
+  }
+});
+
+document.getElementById("togglePurgeAuto").addEventListener("change", async () => {
+  const on = document.getElementById("togglePurgeAuto").checked;
+  document.getElementById("togglePurgeStandby").checked = on;
+  store.settings.purge_standby = on;
   try {
     store = await invoke("save_settings", { settings: store.settings });
   } catch (e) {
@@ -1275,7 +1408,7 @@ function renderTweaks() {
     label.innerHTML = `
       <span class="tweak-tier tier-${t.tier}" title="${t.tier === "high" ? "High risk — may break things" : t.tier === "medium" ? "Medium risk — test after enabling" : "Low risk — safe to toggle"}"></span>
       ${escapeHtml(t.label)}
-      ${t.admin ? '<span class="sh-icon">🛡</span>' : ""}
+      ${t.admin ? '<span class="admin-tag" title="Needs Slipstream running as admin">admin</span>' : ""}
       ${t.reboot ? '<span class="reboot-chip">reboot</span>' : ""}
     `;
     const downfallsText = [t.downfalls, t.tip].filter(Boolean).join("\n\n");
@@ -1303,18 +1436,13 @@ function renderTweaks() {
       row.title = "Requires admin — apply will prompt for elevation";
     }
     btn.addEventListener("click", async () => {
-      try {
-        if (t.appliedOrOn) {
-          tweakCache.tweaks = await invoke("revert_permanent_tweak", { id: t.id });
-        } else {
-          tweakCache.tweaks = await invoke("apply_permanent_tweak", { id: t.id });
-        }
-      } catch (err) {
-        jslog("error", `permanent tweak ${t.id} failed: ${err}`);
-        alert(`Could not ${t.appliedOrOn ? "revert" : "apply"} "${t.label}". Reason: ${err}`);
-        await refreshTweaksData();
+      // Before the first permanent change, offer a System Restore point.
+      if (!t.appliedOrOn && !store.settings.restore_point_offered) {
+        pendingPermanent = { t, btn, act, row };
+        document.getElementById("restorePointModal").hidden = false;
+        return;
       }
-      renderTweaks();
+      await togglePermanent(t, btn, act, row);
     });
     act.appendChild(btn);
     head.appendChild(label);
@@ -1364,9 +1492,134 @@ async function refreshTweaks() {
   await refreshTweaksData();
   renderTweaks();
 }
+
+// Pending permanent change waiting on the restore-point prompt.
+let pendingPermanent = null;
+
+async function togglePermanent(t, btn, act, row) {
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Working…";
+  try {
+    if (t.appliedOrOn) {
+      tweakCache.tweaks = await invoke("revert_permanent_tweak", { id: t.id });
+    } else {
+      tweakCache.tweaks = await invoke("apply_permanent_tweak", { id: t.id });
+    }
+  } catch (err) {
+    jslog("error", `permanent tweak ${t.id} failed: ${err}`);
+    alert(`Could not ${t.appliedOrOn ? "revert" : "apply"} "${t.label}". Reason: ${err}`);
+    await refreshTweaksData();
+  }
+  void act; void row;
+  renderTweaks();
+  void original;
+}
+
+async function markRestorePointOffered() {
+  store.settings.restore_point_offered = true;
+  try {
+    await invoke("mark_restore_point_offered", { offered: true });
+  } catch (e) {
+    jslog("error", `mark_restore_point_offered failed: ${e}`);
+  }
+}
+
+document.getElementById("restorePointCreate").addEventListener("click", async () => {
+  const btn = document.getElementById("restorePointCreate");
+  btn.disabled = true;
+  btn.textContent = "Creating…";
+  try {
+    await invoke("create_restore_point");
+  } catch (e) {
+    alert(`Restore point not created: ${e}\n\nContinuing without one.`);
+  }
+  btn.disabled = false;
+  btn.textContent = "Create restore point";
+  document.getElementById("restorePointModal").hidden = true;
+  await markRestorePointOffered();
+  const p = pendingPermanent;
+  pendingPermanent = null;
+  if (p) await togglePermanent(p.t, p.btn, p.act, p.row);
+});
+
+document.getElementById("restorePointSkip").addEventListener("click", async () => {
+  document.getElementById("restorePointModal").hidden = true;
+  await markRestorePointOffered();
+  const p = pendingPermanent;
+  pendingPermanent = null;
+  if (p) await togglePermanent(p.t, p.btn, p.act, p.row);
+});
+
+// ---------- current system state (read-only) ----------
+function stateClass(state) {
+  if (state === "applied") return "applied";
+  if (state === "default") return "default";
+  return "modified";
+}
+
+function renderCurrentState(states) {
+  const list = document.getElementById("currentStateList");
+  list.innerHTML = "";
+  for (const s of states) {
+    const def = tweakCache.tweaks.find((t) => t.id === s.id) || {};
+    const row = document.createElement("div");
+    row.className = "state-row";
+    const label = def.label || s.id;
+    row.innerHTML = `
+      <div class="state-main">
+        <span class="state-name">${escapeHtml(label)}</span>
+        <span class="state-detail">${escapeHtml(s.detail || "")}</span>
+      </div>
+      <span class="state-chip ${stateClass(s.state)}">${escapeHtml(s.state)}</span>
+    `;
+    list.appendChild(row);
+  }
+  if (!states.length) {
+    list.innerHTML = '<p class="section-hint" style="margin:0">Nothing to report.</p>';
+  }
+}
+
+async function refreshCurrentState() {
+  const list = document.getElementById("currentStateList");
+  list.innerHTML = '<p class="section-hint" style="margin:0">Reading system state…</p>';
+  if (!tweakCache.tweaks.length) await refreshTweaksData();
+  try {
+    const states = await invoke("get_current_state");
+    renderCurrentState(states);
+  } catch (e) {
+    jslog("error", `get_current_state failed: ${e}`);
+    list.innerHTML = '<p class="section-hint" style="margin:0">Could not read system state.</p>';
+  }
+}
 const detectBanner = document.getElementById("detectBanner");
 let detectCandidates = [];
 let detectSuppressed = new Set();
+
+// The banner shows the detected process's own icon (same cache the library
+// uses), so it reads as "this program" rather than a generic game glyph.
+function setDetectIcon(exePath) {
+  const img = document.getElementById("detectIcon");
+  if (!img || !exePath) return;
+  if (img.dataset.exe === exePath) return;
+  img.dataset.exe = exePath;
+  img.hidden = true;
+  img.removeAttribute("src");
+  const cached = gameIconCache.get(exePath);
+  if (cached !== undefined) {
+    img.src = cached;
+    img.hidden = !cached;
+    return;
+  }
+  invoke("get_game_icon", { exePath, iconPath: null })
+    .then((url) => {
+      cacheGameIcon(exePath, url || "");
+      if (img.dataset.exe !== exePath) return;
+      img.src = url || "";
+      img.hidden = !url;
+    })
+    .catch(() => cacheGameIcon(exePath, ""));
+}
 
 async function refreshDetect() {
   try {
@@ -1381,6 +1634,7 @@ async function refreshDetect() {
       document.getElementById("detectTitle").textContent = "Looks like a game is running";
       const stem = first.name.replace(/\.exe$/i, "");
       document.getElementById("detectSub").textContent = `${stem} — turn on game mode?`;
+      setDetectIcon(first.exe_path);
       detectBanner.hidden = false;
     } else {
       detectBanner.hidden = true;
@@ -1431,6 +1685,155 @@ document.getElementById("detectDismissBtn").addEventListener("click", () => {
   refreshDetect().catch(() => {});
 });
 
+// ---------- safety & recovery controls ----------
+function syncSettingsControls() {
+  document.getElementById("toggleDebugLogging").checked = !!store.settings.debug_logging;
+  setDebugLogging(store.settings.debug_logging);
+  document.getElementById("togglePowerPlan").checked = !!store.settings.boost_power_plan;
+  document.getElementById("togglePriority").checked = !!store.settings.boost_priority;
+  document.getElementById("toggleClose").checked = !!store.settings.close_background;
+  const purgeOn = !!store.settings.purge_standby;
+  document.getElementById("togglePurgeStandby").checked = purgeOn;
+  document.getElementById("togglePurgeAuto").checked = purgeOn;
+  document.getElementById("toggleSafeMode").checked = !!store.settings.safe_mode;
+  const wm = document.getElementById("watcherModeSelect");
+  wm.value = ["auto", "window_open", "off"].includes(store.settings.watcher_mode)
+    ? store.settings.watcher_mode
+    : "auto";
+}
+
+function wireSafetyControls() {
+  const safeToggle = document.getElementById("toggleSafeMode");
+  safeToggle.addEventListener("change", async () => {
+    store.settings.safe_mode = safeToggle.checked;
+    try {
+      await invoke("set_safe_mode", { on: safeToggle.checked });
+    } catch (e) {
+      jslog("error", `set_safe_mode failed: ${e}`);
+    }
+  });
+
+  const wm = document.getElementById("watcherModeSelect");
+  wm.addEventListener("change", async () => {
+    store.settings.watcher_mode = wm.value;
+    try {
+      await invoke("set_watcher_mode", { mode: wm.value });
+    } catch (e) {
+      jslog("error", `set_watcher_mode failed: ${e}`);
+    }
+  });
+
+  const modeToggle = document.getElementById("toggleModeSwitch");
+  modeToggle.addEventListener("change", async () => {
+    store.settings.hide_mode_switch = !modeToggle.checked;
+    applyMode();
+    try {
+      store = await invoke("save_settings", { settings: store.settings });
+    } catch (e) {
+      jslog("error", `hide_mode_switch save failed: ${e}`);
+    }
+  });
+
+  document.getElementById("stateRefreshBtn").addEventListener("click", () => refreshCurrentState());
+
+  document.getElementById("resetAllBtn").addEventListener("click", async () => {
+    if (!confirm("Reset every known tweak to Windows defaults? This reverts registry, service, power and bcdedit tweaks now.")) return;
+    const msg = document.getElementById("resetAllMsg");
+    msg.hidden = false;
+    msg.textContent = "Resetting…";
+    try {
+      const states = await invoke("reset_all_defaults");
+      renderCurrentState(states);
+      await refreshTweaks();
+      msg.textContent = "All tweaks reset to Windows defaults.";
+    } catch (e) {
+      msg.textContent = String(e);
+    }
+    setTimeout(() => { msg.hidden = true; }, 4000);
+  });
+
+  document.getElementById("restorePointBtn").addEventListener("click", async () => {
+    const msg = document.getElementById("restorePointMsg");
+    const btn = document.getElementById("restorePointBtn");
+    btn.disabled = true;
+    btn.textContent = "Creating…";
+    try {
+      await invoke("create_restore_point");
+      msg.hidden = false;
+      msg.textContent = "Restore point created.";
+      await markRestorePointOffered();
+    } catch (e) {
+      msg.hidden = false;
+      msg.textContent = String(e);
+    }
+    btn.disabled = false;
+    btn.textContent = "Create now";
+    setTimeout(() => { msg.hidden = true; }, 6000);
+  });
+
+  document.getElementById("exportSettingsBtn").addEventListener("click", async () => {
+    const msg = document.getElementById("ioMsg");
+    try {
+      const p = await invoke("export_settings");
+      msg.hidden = false;
+      msg.textContent = p ? `Exported to ${p}` : "Export cancelled.";
+    } catch (e) {
+      msg.hidden = false;
+      msg.textContent = String(e);
+    }
+    setTimeout(() => { msg.hidden = true; }, 6000);
+  });
+
+  document.getElementById("importSettingsBtn").addEventListener("click", async () => {
+    const msg = document.getElementById("ioMsg");
+    try {
+      const res = await invoke("import_settings");
+      if (res) {
+        store = res;
+        applyTheme(currentTheme());
+        renderBlocklist();
+        renderFolders();
+        renderGames();
+        renderThemeGrid();
+        syncSettingsControls();
+        await refreshTweaks();
+        msg.hidden = false;
+        msg.textContent = "Settings imported.";
+      } else {
+        msg.hidden = false;
+        msg.textContent = "Import cancelled.";
+      }
+    } catch (e) {
+      msg.hidden = false;
+      msg.textContent = String(e);
+    }
+    setTimeout(() => { msg.hidden = true; }, 6000);
+  });
+
+  document.getElementById("copyChangeLogBtn").addEventListener("click", async () => {
+    const msg = document.getElementById("changeLogMsg");
+    try {
+      const path = await invoke("get_change_log_path");
+      try { await navigator.clipboard.writeText(path); } catch (_) {}
+      msg.hidden = false;
+      msg.textContent = path;
+    } catch (e) {
+      msg.hidden = false;
+      msg.textContent = String(e);
+    }
+    setTimeout(() => { msg.hidden = true; }, 5000);
+  });
+}
+
+function showNotice(text) {
+  const t = document.getElementById("noticeToast");
+  if (!t) return;
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(showNotice._t);
+  showNotice._t = setTimeout(() => { t.hidden = true; }, 8000);
+}
+
 // ---------- boot ----------
 
 // UI pollers that go quiet while the window is hidden/minimized. The backend
@@ -1454,14 +1857,7 @@ document.addEventListener("visibilitychange", () => {
 async function boot() {
   store = await invoke("get_store");
   uiMode = store.settings.ui_mode === "advanced" ? "advanced" : "basic";
-  document.getElementById("toggleDebugLogging").checked = !!store.settings.debug_logging;
-  setDebugLogging(store.settings.debug_logging);
-  document.getElementById("togglePowerPlan").checked = store.settings.boost_power_plan;
-  document.getElementById("togglePriority").checked = store.settings.boost_priority;
-  document.getElementById("toggleClose").checked = store.settings.close_background;
-  const purgeOn = store.settings.purge_standby === undefined ? true : !!store.settings.purge_standby;
-  document.getElementById("togglePurgeStandby").checked = purgeOn;
-  document.getElementById("togglePurgeAuto").checked = purgeOn;
+  syncSettingsControls();
   renderBlocklist();
   renderFolders();
   renderGames();
@@ -1469,6 +1865,7 @@ async function boot() {
   applyTheme(currentTheme());
   setStatus();
   wireWindowControls();
+  wireSafetyControls();
   refreshTweaks();
   applyMode();
 
@@ -1495,15 +1892,18 @@ async function boot() {
 
   refreshSteamPicker().catch((e) => jslog("error", `refreshSteamPicker failed: ${e}`));
   refreshDetect().catch((e) => jslog("error", `refreshDetect at boot failed: ${e}`));
-  addPoller(() => {
-    refreshDetect().catch((e) => jslog("error", `refreshDetect poll failed: ${e}`));
-  }, 5000);
+  // No background detect timer: detection re-runs on demand (Games tab opened,
+  // window shown, rescan button) — never on a poll.
 
   try {
     const initial = await invoke("get_status");
     status = { ...status, ...initial };
+    // A boost outlives the window (close → tray → reopen), so take the backend's
+    // word for whether one is running instead of assuming Idle.
+    basicRunning = !!status.basic_active;
     setStatus();
     renderGames();
+    renderHome();
   } catch (e) {
     jslog("error", `get_status failed at boot: ${e}`);
   }
@@ -1512,9 +1912,21 @@ async function boot() {
 const unlisteners = [];
 listen("slipstream://status", (event) => {
   status = { ...status, ...event.payload };
+  // A manual boost can start or end without this window's last click: the game
+  // exited, or it was started from the other screen. Keep both UIs honest.
+  const active = !!status.basic_active;
+  if (active !== basicRunning) {
+    basicRunning = active;
+    if (!active) basicBoostWasRunning = false;
+    renderHome();
+  }
   setStatus();
   renderGames();
 }).then((un) => unlisteners.push(un)).catch((e) => jslog("error", `status listen failed: ${e}`));
+
+listen("slipstream://notice", (event) => {
+  showNotice(String(event.payload));
+}).then((un) => unlisteners.push(un)).catch((e) => jslog("error", `notice listen failed: ${e}`));
 
 // Detach Tauri event subscriptions when the webview tears down so we don't
 // leave listeners (or their backing ids) alive across a reload/close path.

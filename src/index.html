@@ -6,7 +6,7 @@
   <title>Slipstream</title>
   <link rel="stylesheet" href="style.css" />
 </head>
-<body>
+<body data-mode="basic">
   <div class="app">
     <header class="topbar" data-tauri-drag-region>
       <div class="brand">
@@ -19,16 +19,16 @@
         <button class="mode-btn active" data-mode="basic" role="tab" aria-selected="true">Basic</button>
         <button class="mode-btn" data-mode="advanced" role="tab" aria-selected="false">Advanced</button>
       </div>
-      <div class="status-pill" id="statusPill">
-        <span class="dot"></span>
-        <span id="statusText">Idle</span>
-      </div>
-      <button id="restartGpuBtn" class="topbar-btn no-drag" title="Restart the graphics driver without rebooting (like Win+Ctrl+Shift+B). Screen will flicker.">⟳ Restart GPU</button>
-      <span id="restartGpuMsg" class="topbar-msg no-drag" hidden></span>
-      <div class="win-controls no-drag" id="winControls">
-        <button id="winMin" class="win-btn" title="Minimize" aria-label="Minimize">🗕</button>
-        <button id="winMax" class="win-btn" title="Maximize" aria-label="Maximize">🗖</button>
-        <button id="winClose" class="win-btn win-close" title="Close" aria-label="Close">✕</button>
+      <div class="topbar-right no-drag">
+        <div class="status-pill" id="statusPill">
+          <span class="dot"></span>
+          <span id="statusText">Idle</span>
+        </div>
+        <div class="win-controls no-drag" id="winControls">
+          <button id="winMin" class="win-btn" title="Minimize" aria-label="Minimize">–</button>
+          <button id="winMax" class="win-btn" title="Maximize" aria-label="Maximize">□</button>
+          <button id="winClose" class="win-btn win-close" title="Close" aria-label="Close">✕</button>
+        </div>
       </div>
     </header>
 
@@ -39,45 +39,86 @@
     </nav>
 
     <section id="panel-home" class="panel home">
-      <div class="home-hero">
-        <div class="home-title">Slipstream</div>
-        <div class="home-sub">Boost your PC while you play</div>
+      <div class="home-top">
+        <div class="home-hero">
+          <div class="home-eyebrow">Slipstream</div>
+          <h1 class="home-title">Ready when you are</h1>
+          <div class="home-sub">One click boosts Windows for the game you're playing. Everything it changes is put back when you stop.</div>
+        </div>
+        <button id="basicSettingsBtn" class="btn ghost small" title="Open the full controls">Settings</button>
       </div>
+
       <div id="gameAskToast" class="game-ask" hidden>
-        <div class="game-ask-name" id="gameAskName">Name</div>
-        <div class="game-ask-sub">Is this a game?</div>
+        <div class="game-ask-body">
+          <div class="game-ask-name" id="gameAskName">Name</div>
+          <div class="game-ask-sub">Looks like a game just started. Add it so Slipstream can boost for it?</div>
+        </div>
         <div class="game-ask-actions">
           <button id="gameAskYes" class="btn primary small">Yes</button>
           <button id="gameAskNo" class="btn ghost small">No</button>
         </div>
       </div>
-      <button id="basicRunBtn" class="run-btn">
-        <span class="run-icon" id="basicRunIcon" aria-hidden="true">▶</span>
-        <span id="basicRunLabel">Run</span>
-      </button>
-      <div class="home-status" id="basicStatus" hidden></div>
-      <label class="toggle-row home-toggle" id="purgeToggleRow">
-        <input type="checkbox" id="togglePurgeStandby" />
-        <span>Free up standby RAM when you hit Run</span>
-      </label>
-      <div class="home-games">
-        <div class="home-games-head">
-          <span id="homeGamesTitle">No games detected</span>
-          <button id="homeRescanBtn" class="btn ghost small" title="Re-check running games">⟳</button>
+
+      <div class="home-grid">
+        <div class="home-card home-boost">
+          <div class="home-card-head">
+            <span class="home-card-title">Your boost</span>
+            <span class="home-state" id="basicStateTag">Idle</span>
+          </div>
+          <button id="basicRunBtn" class="run-btn">
+            <span class="run-icon" id="basicRunIcon" aria-hidden="true">▶</span>
+            <span class="run-text">
+              <span class="run-label" id="basicRunLabel">Boost</span>
+              <span class="run-sub" id="basicRunSub">Boost this PC now</span>
+            </span>
+          </button>
+          <div class="home-status" id="basicStatus" hidden></div>
+          <ul class="home-effects" id="basicEffects"></ul>
+          <label class="toggle-row home-toggle" id="purgeToggleRow">
+            <input type="checkbox" id="togglePurgeStandby" />
+            <span>Free up standby RAM when you hit Boost</span>
+          </label>
         </div>
-        <div id="homeGameList" class="home-game-list"></div>
-        <p class="home-games-hint" id="homeGamesHint">Slipstream watches for games on your PC. Start a game, then hit Run.</p>
+
+        <div class="home-card home-games">
+          <div class="home-games-head">
+            <span class="home-card-title" id="homeGamesTitle">No games detected</span>
+            <button id="homeRescanBtn" class="btn ghost small" title="Re-check running games">⟳</button>
+          </div>
+          <div id="homeGameList" class="home-game-list"></div>
+          <p class="home-games-hint" id="homeGamesHint">Slipstream watches for games on your PC. Start a game, then hit Boost.</p>
+        </div>
       </div>
     </section>
 
     <main>
       <section id="panel-games" class="panel active">
+        <div class="view-head">
+          <div class="view-head-text">
+            <span class="view-eyebrow">Library</span>
+            <h1 class="view-title">Games</h1>
+            <p class="view-sub">Slipstream only watches these executables. It never launches a game and never touches its process, unless you turn on High priority for that game.</p>
+          </div>
+          <div class="view-actions">
+            <button id="addCustomBtn" class="btn primary small">Add exe</button>
+            <button id="scanFolderBtn" class="btn ghost small">Scan folder</button>
+          </div>
+        </div>
+
+        <div id="boostStrip" class="boost-strip">
+          <div class="boost-strip-text">
+            <span class="boost-strip-title" id="boostStripTitle">Not boosting</span>
+            <span class="boost-strip-sub" id="boostStripSub">Boost now applies your settings immediately — no need to wait for a watched game.</span>
+          </div>
+          <button id="boostStripBtn" class="btn primary small">Boost now</button>
+        </div>
+
         <div id="actionStrip" class="action-strip" hidden>
           <span class="action-strip-label" id="actionStripText">Game mode active</span>
         </div>
         <div id="detectBanner" class="detect-banner" hidden>
           <div class="detect-banner-inner">
-            <div class="detect-icon" aria-hidden="true">🎮</div>
+            <img id="detectIcon" class="detect-icon" alt="" hidden />
             <div class="detect-body">
               <div class="detect-title" id="detectTitle">Looks like a game is running</div>
               <div class="detect-sub" id="detectSub">Nothing</div>
@@ -88,6 +129,7 @@
             </div>
           </div>
         </div>
+
         <div class="panel-toolbar">
           <div class="steam-picker">
             <select id="steamSelect" class="select" aria-label="Add a Steam game">
@@ -95,8 +137,7 @@
             </select>
             <button id="refreshSteamBtn" class="btn ghost small" title="Re-scan Steam library">⟳</button>
           </div>
-          <button id="scanFolderBtn" class="btn ghost">Scan folder</button>
-          <button id="addCustomBtn" class="btn ghost">Add exe</button>
+          <span class="toolbar-hint">or re-scan your Steam library above</span>
         </div>
         <div id="scanFolderChips" class="chip-list" hidden></div>
         <div id="gameList" class="game-list"></div>
@@ -106,118 +147,249 @@
       </section>
 
       <section id="panel-folders" class="panel">
-        <div class="section-head">
-          <h2 class="section-title" style="margin:0">Library folders</h2>
+        <div class="view-head">
+          <div class="view-head-text">
+            <span class="view-eyebrow">Library</span>
+            <h1 class="view-title">Folders</h1>
+            <p class="view-sub">Folders scanned for game executables. Each one is scanned on demand from the Games tab — never in the background.</p>
+          </div>
+          <div class="view-actions">
+            <button id="addFolderBtn" class="btn primary small">Add folder…</button>
+          </div>
         </div>
-        <p class="section-hint">Folders scanned for game executables. You can add as many as you like — each one is scanned on demand from the Games tab.</p>
         <div id="folderGrid" class="folder-grid"></div>
-        <div class="add-row">
-          <button id="addFolderBtn" class="btn ghost small">Add folder…</button>
-        </div>
         <p id="folderEmptyHint" class="section-hint">No folders yet. Add one to start scanning for games.</p>
       </section>
 
-<section id="panel-settings" class="panel">
+      <section id="panel-settings" class="panel">
+        <div class="view-head">
+          <div class="view-head-text">
+            <span class="view-eyebrow">Settings</span>
+            <h1 class="view-title">Controls &amp; system changes</h1>
+            <p class="view-sub">Grouped by what it touches: nothing on this machine, Windows itself, or diagnostics.</p>
+          </div>
+        </div>
+
         <nav class="sub-tabs" role="tablist">
-          <button class="sub-tab active" data-sub="theme" role="tab" aria-selected="true">Theme</button>
-          <button class="sub-tab" data-sub="close" role="tab" aria-selected="false">Always close</button>
-          <button class="sub-tab" data-sub="boost" role="tab" aria-selected="false">Boost behavior</button>
-          <button class="sub-tab" data-sub="tweaks" role="tab" aria-selected="false">Windows tweaks</button>
-          <button class="sub-tab" data-sub="debug" role="tab" aria-selected="false">Debug</button>
+          <button class="sub-tab active" data-sub="safe" role="tab" aria-selected="true">Safe</button>
+          <button class="sub-tab" data-sub="windows" role="tab" aria-selected="false">Changes Windows</button>
+          <button class="sub-tab" data-sub="diagnostics" role="tab" aria-selected="false">Diagnostics</button>
         </nav>
 
-        <div id="sub-theme" class="sub-panel active">
-          <div class="section-head">
-            <h2 class="section-title" style="margin:0">Theme</h2>
-          </div>
-          <p class="section-hint">Pick the storefront vibe. This changes only the look of Slipstream — never what it does.</p>
-          <div id="themeGrid" class="theme-grid"></div>
-        </div>
+        <div id="sub-safe" class="sub-panel active">
+          <p class="sub-role">Nothing in this group writes a Windows setting. Blocklisted apps are closed while a watched game runs, and the power plan is put back on exit.</p>
 
-        <div id="sub-close" class="sub-panel">
-          <div class="section-head">
-            <h2 class="section-title" style="margin:0">What gets closed while a watched game is running</h2>
-          </div>
-          <p class="section-hint">Processes below are force-closed while your game is running. Nothing is reopened afterwards — that's on purpose.</p>
-          <div id="blocklist" class="tlist"></div>
-          <div class="add-row">
-            <input id="newProcessInput" type="text" placeholder="ProcessName.exe" />
-            <button id="addProcessBtn" class="btn ghost small">Add</button>
-          </div>
-          <div class="add-row">
-            <button id="pickRunningBtn" class="btn ghost small">Pick from running processes…</button>
-            <button id="restoreDefaultsBtn" class="btn ghost small">Restore defaults</button>
-          </div>
-        </div>
-
-        <div id="sub-boost" class="sub-panel">
-          <div class="section-head">
-            <h2 class="section-title" style="margin:0">Boost behavior (global defaults)</h2>
-          </div>
-          <p class="section-hint">These apply to every game unless a game overrides them in its own Options panel.</p>
-          <label class="toggle-row">
-            <input type="checkbox" id="togglePowerPlan" />
-            <span class="tweak-tier tier-medium" title="Medium risk — may affect laptop battery"></span>
-            <span>Switch Windows to High Performance power plan while watched game is running</span>
-          </label>
-          <span class="tweak-eff">Effectiveness: High on desktops; moderate on laptops (trade-off with battery/thermals).</span>
-          <label class="toggle-row">
-            <input type="checkbox" id="togglePriority" />
-            <span class="tweak-tier tier-medium" title="Medium risk — can cause issues with anti-cheat"></span>
-            <span>Raise the game's process priority to High (off by default — touches the game's own process; leave off for anti-cheat protected games)</span>
-          </label>
-          <span class="tweak-eff">Effectiveness: Variable — helps CPU-bound games on systems with heavy background load; little evidence otherwise.</span>
-          <label class="toggle-row">
-            <input type="checkbox" id="toggleClose" />
-            <span class="tweak-tier tier-low" title="Low risk — safe to enable"></span>
-            <span>Close blocklisted background apps while a watched game is running</span>
-          </label>
-          <span class="tweak-eff">Effectiveness: High if you have &lt;8GB RAM or many apps running; negligible on 16GB+.</span>
-          <label class="toggle-row">
-            <input type="checkbox" id="togglePurgeAuto" />
-            <span class="tweak-tier tier-low" title="Low risk — one-time memory flush"></span>
-            <span>Free up standby RAM when a watched game starts boosting (admin)</span>
-          </label>
-          <span class="tweak-eff">Effectiveness: High when standby RAM is large (&gt;2GB); one-time flush, not persistent.</span>
-          <div class="boost-row">
-            <div class="boost-row-text">
-              <span class="boost-row-title">Free up standby RAM now</span>
-              <span class="boost-row-sub">Empty the Windows standby memory list once (admin, one-time flush).</span>
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Look</h2>
+              <p class="group-sub">Changes only how Slipstream looks — never what it does.</p>
             </div>
-            <button id="purgeRamBtn" class="btn ghost small">Free RAM now</button>
-          </div>
-          <p class="section-hint" id="purgeRamMsg" hidden></p>
+            <div id="themeGrid" class="theme-grid"></div>
+            <div class="mode-row">
+              <div class="mode-row-text">
+                <span class="mode-row-title">Interface mode</span>
+                <span class="mode-row-sub">Basic is the single Boost screen. Advanced adds Games, Folders and every control on this tab.</span>
+              </div>
+              <div class="mode-switch" role="group" aria-label="Interface mode">
+                <button id="modeBasicBtn" class="mode-btn" data-mode="basic" role="tab" aria-selected="false">Basic</button>
+                <button id="modeAdvancedBtn" class="mode-btn" data-mode="advanced" role="tab" aria-selected="true">Advanced</button>
+              </div>
+            </div>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggleModeSwitch" />
+              <span>Show the Basic / Advanced switch in the top bar</span>
+            </label>
+            <span class="tweak-eff">Turn it off once you've picked a mode — the Basic screen stays clean, and you can switch back from here any time.</span>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">When a game is running</h2>
+              <p class="group-sub">Global defaults. Each game can override them from its own options.</p>
+            </div>
+            <label class="toggle-row">
+              <input type="checkbox" id="togglePowerPlan" />
+              <span class="tweak-tier tier-medium" title="Medium risk — may affect laptop battery"></span>
+              <span>Switch Windows to High Performance power plan while watched game is running</span>
+            </label>
+            <span class="tweak-eff">Effectiveness: High on desktops; moderate on laptops (trade-off with battery/thermals).</span>
+            <label class="toggle-row">
+              <input type="checkbox" id="togglePriority" />
+              <span class="tweak-tier tier-medium" title="Medium risk — can cause issues with anti-cheat"></span>
+              <span>Raise the game's process priority to High (off by default — touches the game's own process; leave off for anti-cheat protected games)</span>
+            </label>
+            <span class="tweak-eff">Effectiveness: Variable — helps CPU-bound games on systems with heavy background load; little evidence otherwise.</span>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggleClose" />
+              <span class="tweak-tier tier-low" title="Low risk — safe to enable"></span>
+              <span>Close blocklisted background apps while a watched game is running</span>
+            </label>
+            <span class="tweak-eff">Effectiveness: High if you have &lt;8GB RAM or many apps running; negligible on 16GB+.</span>
+            <label class="toggle-row">
+              <input type="checkbox" id="togglePurgeAuto" />
+              <span class="tweak-tier tier-low" title="Low risk — one-time memory flush"></span>
+              <span>Free up standby RAM when a watched game starts boosting (admin)</span>
+            </label>
+            <span class="tweak-eff">Effectiveness: High when standby RAM is large (&gt;2GB); one-time flush, not persistent.</span>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Always close</h2>
+              <p class="group-sub">Processes force-closed while your game is running. Nothing is reopened afterwards — that's on purpose.</p>
+            </div>
+            <div id="blocklist" class="tlist"></div>
+            <div class="add-row">
+              <input id="newProcessInput" type="text" placeholder="ProcessName.exe" />
+              <button id="addProcessBtn" class="btn ghost small">Add</button>
+            </div>
+            <div class="add-row">
+              <button id="pickRunningBtn" class="btn ghost small">Pick from running processes…</button>
+              <button id="restoreDefaultsBtn" class="btn ghost small">Restore defaults</button>
+            </div>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Safety</h2>
+              <p class="group-sub">One switch that removes every Windows-changing tweak from a boost, plus the watcher policy.</p>
+            </div>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggleSafeMode" />
+              <span class="tweak-tier tier-low" title="Low risk — restricts what the app is allowed to do"></span>
+              <span><b>Safe mode</b> — limit every boost to the power plan and blocklist only. No registry, service, or bcdedit changes are ever made while this is on.</span>
+            </label>
+            <label class="toggle-row tri">
+              <span>Background watcher</span>
+              <select id="watcherModeSelect" class="select small">
+                <option value="auto">Always watch (5s)</option>
+                <option value="window_open">Only while this window is open</option>
+                <option value="off">Off — no background polling</option>
+              </select>
+            </label>
+            <span class="tweak-eff">Effectiveness: "Always watch" raises the foreground game the moment it launches. "Off" means Slipstream does nothing at all unless you hit Run.</span>
+            <div class="boost-row">
+              <div class="boost-row-text">
+                <span class="boost-row-title">Create a System Restore point</span>
+                <span class="boost-row-sub">Snapshot before making permanent tweaks. Windows allows one per 24h by default; needs System Protection on.</span>
+              </div>
+              <button id="restorePointBtn" class="btn ghost small">Create now</button>
+            </div>
+            <p class="section-hint" id="restorePointMsg" hidden></p>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Backup</h2>
+              <p class="group-sub">Save your blocklist, per-game options, and tweak choices to a JSON file — or load them back. Importing only reads known fields; nothing in the file is ever executed.</p>
+            </div>
+            <div class="add-row">
+              <button id="exportSettingsBtn" class="btn ghost small">Export…</button>
+              <button id="importSettingsBtn" class="btn ghost small">Import…</button>
+            </div>
+            <p class="section-hint" id="ioMsg" hidden></p>
+          </section>
         </div>
 
-        <div id="sub-tweaks" class="sub-panel">
-          <div class="section-head">
-            <h2 class="section-title" style="margin:0">Windows tweaks — per boost</h2>
-          </div>
-          <p class="section-hint">Optional tweaks applied while a watched game is boosting and reverted when it exits. Items marked <span class="admin-chip">shield</span> need Slipstream running as admin — if it isn't, they're greyed out and toggling requests elevation.</p>
-          <div id="boostTweakList" class="tlist"></div>
+        <div id="sub-windows" class="sub-panel">
+          <p class="sub-role">Everything here writes to Windows — registry, services, power plan or bcdedit. Session tweaks are reverted when the game exits; permanent ones have an explicit Revert.</p>
 
-          <div class="section-head" style="margin-top:22px">
-            <h2 class="section-title" style="margin:0">Windows tweaks — once (permanent)</h2>
-          </div>
-          <p class="section-hint">One-time tweaks applied to the machine and tracked in store.json; each shows an "Applied" state and an explicit Revert button. Several need a reboot.</p>
-          <div id="permanentTweakList" class="tweak-list"></div>
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Per boost</h2>
+              <p class="group-sub">Applied while a watched game is boosting, reverted when it exits. Items marked <span class="admin-tag">admin</span> need Slipstream running as admin — if it isn't, they're greyed out and toggling requests elevation.</p>
+            </div>
+            <div id="boostTweakList" class="tlist"></div>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Once (permanent)</h2>
+              <p class="group-sub">One-time tweaks applied to the machine and tracked in store.json; each shows an "Applied" state and an explicit Revert button. Several need a reboot.</p>
+            </div>
+            <div id="permanentTweakList" class="tweak-list"></div>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">One-off actions</h2>
+              <p class="group-sub">These run immediately and do not wait for a game.</p>
+            </div>
+            <div class="boost-row">
+              <div class="boost-row-text">
+                <span class="boost-row-title">Free up standby RAM now</span>
+                <span class="boost-row-sub">Empty the Windows standby memory list once (admin, one-time flush).</span>
+              </div>
+              <button id="purgeRamBtn" class="btn ghost small">Free RAM now</button>
+            </div>
+            <p class="section-hint" id="purgeRamMsg" hidden></p>
+            <div class="boost-row">
+              <div class="boost-row-text">
+                <span class="boost-row-title">Restart the graphics driver</span>
+                <span class="boost-row-sub">Software equivalent of Win+Ctrl+Shift+B. The screen flickers and GPU-accelerated windows may need a moment to recover.</span>
+              </div>
+              <button id="restartGpuBtn" class="btn ghost small" title="Restart the graphics driver without rebooting (like Win+Ctrl+Shift+B). Screen will flicker.">⟳ Restart GPU</button>
+            </div>
+            <span id="restartGpuMsg" class="section-hint" hidden></span>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Current system state</h2>
+              <p class="group-sub">Read-only snapshot of every tweak this app knows about, read live from Windows. <b>Applied</b> = Slipstream's setting is in place, <b>Default</b> = Windows default, <b>Modified</b> = changed by something else. Nothing here changes on its own.</p>
+              <button id="stateRefreshBtn" class="btn ghost small">⟳ Refresh</button>
+            </div>
+            <div id="currentStateList" class="tweak-list"></div>
+            <div class="danger-row">
+              <div class="danger-row-text">
+                <span class="danger-row-title">Reset every tweak to Windows defaults</span>
+                <span class="danger-row-sub">Reverts all known registry/service/power/bcdedit tweaks to stock. Takes effect immediately (some need a reboot).</span>
+              </div>
+              <button id="resetAllBtn" class="btn danger small">Reset all defaults</button>
+            </div>
+            <p class="section-hint" id="resetAllMsg" hidden></p>
+          </section>
         </div>
 
-        <div id="sub-debug" class="sub-panel">
-          <div class="section-head">
-            <h2 class="section-title" style="margin:0">Debug</h2>
-          </div>
-          <label class="toggle-row">
-            <input type="checkbox" id="toggleDebugLogging" />
-            <span class="tweak-tier tier-low" title="Low risk — diagnostic only, no performance impact"></span>
-            <span>Debug logging (writes <code>slipstream-debug.log</code> next to the exe and mirrors every line to the toa.sh console)</span>
-          </label>
-          <span class="tweak-eff">Effectiveness: None for performance — use only when troubleshooting issues.</span>          <div class="add-row">
-            <button id="copyLogPathBtn" class="btn ghost small">Copy log path</button>
-            <button id="toaBtn" class="btn ghost small">Open debug console (toa.sh)</button>
-          </div>
-          <p class="section-hint">The debug console is its own small OS window (<b>toa.sh</b>) showing every log line live. Toggle it any time with <b>F12</b> or <b>Ctrl+`</b> — it starts closed. Debug logging is off by default; enable it when you need to capture what's happening.</p>
-          <button id="saveSettingsBtn" class="btn primary">Save settings</button>
+        <div id="sub-diagnostics" class="sub-panel">
+          <p class="sub-role">Nothing here affects performance or Windows settings. The console is its own small window (toa.sh); toggle it any time with F12 or Ctrl+`.</p>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Logging</h2>
+              <p class="group-sub">Debug logging writes <code>slipstream-debug.log</code> next to the exe and mirrors every line to the toa.sh console.</p>
+            </div>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggleDebugLogging" />
+              <span class="tweak-tier tier-low" title="Low risk — diagnostic only, no performance impact"></span>
+              <span>Debug logging</span>
+            </label>
+            <span class="tweak-eff">Effectiveness: None for performance — use only when troubleshooting issues.</span>
+            <div class="kv">
+              <span>Debug log</span>
+              <code id="logPath">—</code>
+            </div>
+            <div class="add-row">
+              <button id="copyLogPathBtn" class="btn ghost small">Copy log path</button>
+              <button id="toaBtn" class="btn ghost small">Open debug console (toa.sh)</button>
+            </div>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
+              <h2 class="group-title">Change log</h2>
+              <p class="group-sub">Every tweak Slipstream applied or reverted, with a timestamp. Rotates at 1 MB.</p>
+            </div>
+            <div class="add-row">
+              <button id="copyChangeLogBtn" class="btn ghost small">Copy change log path</button>
+            </div>
+            <p class="section-hint" id="changeLogMsg" hidden></p>
+          </section>
+        </div>
+
+        <div class="settings-foot">
+          <span class="settings-foot-note">Everything above saves as you change it. This re-saves the controls on screen.</span>
+          <button id="saveSettingsBtn" class="btn ghost small">Save settings</button>
         </div>
       </section>
     </main>
@@ -340,6 +512,20 @@
         </div>
       </div>
     </div>
+
+    <div id="restorePointModal" class="modal" hidden>
+      <div class="modal-card">
+        <h3>Create a restore point first?</h3>
+        <p class="section-hint">You're about to apply a <b>permanent</b> tweak. A System Restore point lets you roll back if something goes wrong.</p>
+        <p class="section-hint">Windows only allows one restore point every 24 hours by default, and System Protection must be enabled. You can also skip and create one later from Settings → Safe.</p>
+        <div class="modal-actions">
+          <button id="restorePointSkip" class="btn ghost small">Skip</button>
+          <button id="restorePointCreate" class="btn primary small">Create restore point</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="noticeToast" class="notice-toast" hidden></div>
   </div>
 
   <script type="module" src="main.js"></script>

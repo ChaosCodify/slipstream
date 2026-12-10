@@ -24,6 +24,40 @@ if you don't believe me.
 
 Windows only. Fork it, break it, fix it — that's the point.
 
+## What Slipstream actually touches (handles opened)
+
+Slipstream is deliberately conservative about opening handles to other
+processes. Here is the complete list:
+
+- **Watching games**: one Toolhelp32 system snapshot per 5s to read process
+  *names* only. No handle is opened to any individual process just to see if it
+  is running, and no per-process module (DLL) scan is performed.
+- **The game's own process**: a handle is opened **only** when you enable
+  "Raise process priority to High" for that game (opt-in, off by default). When
+  it fires it does exactly one `OpenProcess(PROCESS_SET_INFORMATION)` +
+  `SetPriorityClass(HIGH)` and immediately closes the handle. Nothing else is
+  ever read from or written to the game.
+- **Blocklisted background apps**: closed with a **single** `taskkill` call per
+  boost (all matching images in one invocation), never with PowerShell.
+- **System tweaks**: registry values, service start states, the power plan, and
+  bcdedit flags — each changed via Windows' own `reg` / `sc` / `powercfg` /
+  `bcdedit`, and each change's prior value is written to a journal so it can be
+  reverted even if the app crashes mid-boost.
+
+No internet calls anywhere in this thing. Go check `main.rs` yourself
+if you don't believe me.
+
+## Low overhead
+
+- Closing the window **destroys** it (WebView2 fully unloads, memory is
+  returned) and Slipstream keeps running in the **tray**. Reopen from the tray;
+  quit from the tray menu.
+- The background watcher is a single thread on a 5s interval and can be set to
+  `auto`, `window_open`, or `off` (Settings → Safety).
+- Detection is on-demand: it runs when you open the Games tab or hit Rescan —
+  not on a timer.
+
+
 You can tag me in posts with your screenshots and ill add some to this:
 <img width="1100" height="760" alt="image" src="https://github.com/user-attachments/assets/877ef486-6e21-4406-91c5-85eeef579990" />
 

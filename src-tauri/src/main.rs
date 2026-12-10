@@ -19,15 +19,15 @@
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-use sysinfo::{ProcessesToUpdate, System};
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, ProcessesToUpdate, System};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl};
 use uuid::Uuid;
 
@@ -61,6 +61,31 @@ fn process_sys() -> std::sync::MutexGuard<'static, System> {
 // Set to true when the app is tearing down so the watcher thread can exit its
 // loop instead of sleeping/running through process enumeration one last time.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+// Whether the main window currently exists. Closing the window *destroys* it
+// (so WebView2 fully exits and its memory is reclaimed); the app keeps running
+// in the tray. `watcher_mode = "window_open"` only polls while this is true.
+static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+// Set just before a deliberate quit (tray -> Quit). The ExitRequested handler
+// keeps the app alive on window-close, but must allow this one through.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+// Cached watcher policy ("auto" | "window_open" | "off"). The watcher thread
+// reads this instead of re-reading + re-parsing store.json on every wake, so a
+// session with the watcher off does no file I/O at all while idle.
+static WATCHER_MODE: AtomicU8 = AtomicU8::new(WATCHER_AUTO);
+const WATCHER_AUTO: u8 = 0;
+const WATCHER_WINDOW_OPEN: u8 = 1;
+const WATCHER_OFF: u8 = 2;
+
+fn watcher_mode_code(mode: &str) -> u8 {
+    match mode {
+        "window_open" => WATCHER_WINDOW_OPEN,
+        "off" => WATCHER_OFF,
+        _ => WATCHER_AUTO,
+    }
+}
 
 fn log_dir() -> PathBuf {
     // Save the log right next to the exe, wherever that exe happens to live
@@ -124,8 +149,15 @@ fn now_stamp() -> String {
     format!("{ms}")
 }
 
+// Formatting a log line is real work (allocations, syscalls for the timestamp)
+// and debug logging is off by default, so gate the whole thing on the flag
+// instead of formatting first and discarding the result.
 macro_rules! dlog {
-    ($($arg:tt)*) => { log_msg(&format!($($arg)*)) };
+    ($($arg:tt)*) => {
+        if DEBUG_LOGGING.load(Ordering::Relaxed) {
+            log_msg(&format!($($arg)*));
+        }
+    };
 }
 
 // ---------- data model ----------
@@ -180,15 +212,35 @@ struct Settings {
     #[serde(default)]
     debug_logging: bool, // opt-in: write the debug log + show toa console mirror
     #[serde(default = "default_ui_mode")]
-    ui_mode: String, // "basic" (one-click Run) | "advanced" (full UI)
-    #[serde(default = "default_true")]
-    purge_standby: bool, // Basic one-click Run also flushes the standby RAM list
+    ui_mode: String, // "basic" (one-click Boost) | "advanced" (full UI)
+    // Hide the Basic / Advanced switch in the top bar. The mode is still
+    // changeable from Settings → Safe → Look.
+    #[serde(default)]
+    hide_mode_switch: bool,
+    #[serde(default)]
+    purge_standby: bool, // manual standgy-RAM flush (Basic Run / Free RAM button); OFF by default
     #[serde(default)]
     inpoutx64_disabled: bool, // Known Issues: KB5121003 workaround — disables inpoutx64 service
+    // Background watcher policy. "auto" = always poll; "window_open" = only poll
+    // while the Slipstream window exists; "off" = never poll in the background.
+    #[serde(default = "default_watcher_mode")]
+    watcher_mode: String,
+    // Safe mode: restrict every boost to the power plan + blocklist only. No
+    // registry / service / bcdedit changes are ever made while this is on.
+    #[serde(default)]
+    safe_mode: bool,
+    // Set once the user has been offered a System Restore point, so we don't
+    // re-prompt before every permanent tweak.
+    #[serde(default)]
+    restore_point_offered: bool,
 }
 
 fn default_ui_mode() -> String {
     "basic".into()
+}
+
+fn default_watcher_mode() -> String {
+    "auto".into()
 }
 
 fn default_true() -> bool {
@@ -227,8 +279,12 @@ impl Default for Settings {
             dismissed_games: vec![],
             debug_logging: false,
             ui_mode: default_ui_mode(),
-            purge_standby: true,
+            hide_mode_switch: false,
+            purge_standby: false,
             inpoutx64_disabled: false,
+            watcher_mode: default_watcher_mode(),
+            safe_mode: false,
+            restore_point_offered: false,
         }
     }
 }
@@ -292,6 +348,286 @@ fn write_store(app: &AppHandle, store: &Store) -> Result<(), String> {
     fs::write(path, raw).map_err(|e| e.to_string())
 }
 
+fn data_dir(app: &AppHandle) -> PathBuf {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .expect("no app data dir available");
+    fs::create_dir_all(&dir).ok();
+    dir
+}
+
+/// Write a file atomically: write to a temp sibling, then rename over the
+/// target (std::fs::rename replaces on Windows). Prevents a crash mid-write
+/// from leaving a half-written journal/settings file.
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+// ---------- revert journal ----------
+//
+// Before any *session* tweak is applied (power plan / registry value / service
+// start state / process priority) we record the prior value here. Each entry
+// is removed as its revert succeeds. On launch, if the journal is non-empty and
+// no boost is active, we revert whatever is left and tell the user — so a crash
+// or force-kill mid-boost can never leave the machine in a tweaked state.
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct JournalEntry {
+    id: String,
+    kind: String, // "reg" | "service" | "power" | "priority"
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    prior: serde_json::Value,
+}
+
+fn journal_path(app: &AppHandle) -> PathBuf {
+    data_dir(app).join("revert-journal.json")
+}
+
+fn read_journal(app: &AppHandle) -> Vec<JournalEntry> {
+    let path = journal_path(app);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<JournalEntry>>(&raw).unwrap_or_default()
+}
+
+fn write_journal(app: &AppHandle, entries: &[JournalEntry]) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
+    atomic_write(&journal_path(app), raw.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn journal_add(app: &AppHandle, entry: JournalEntry) {
+    let mut entries = read_journal(app);
+    // One entry per id — a re-applied tweak just refreshes its prior value.
+    entries.retain(|e| e.id != entry.id);
+    entries.push(entry);
+    if let Err(e) = write_journal(app, &entries) {
+        dlog!("journal write failed: {e}");
+    }
+}
+
+fn journal_remove(app: &AppHandle, id: &str) {
+    let mut entries = read_journal(app);
+    let before = entries.len();
+    entries.retain(|e| e.id != id);
+    if entries.len() != before {
+        let _ = write_journal(app, &entries);
+    }
+}
+
+/// Query the prior value of a registry value before we overwrite it.
+/// Returns JSON `{ "type": "REG_DWORD", "data": <n|string> }` or null when the
+/// value does not exist yet (so the revert deletes it).
+fn capture_reg_prior(key: &str, name: &str) -> serde_json::Value {
+    let out = hidden_command("reg")
+        .args(["query", key, "/v", name])
+        .output();
+    let Ok(o) = out else {
+        return serde_json::Value::Null;
+    };
+    if !o.status.success() {
+        return serde_json::Value::Null;
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    let lname = name.to_lowercase();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.to_lowercase().starts_with(&lname) {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let typ = parts[1].to_string();
+                let data = parts[2..].join(" ");
+                if typ.eq_ignore_ascii_case("REG_DWORD") {
+                    if let Some(hex) = data.trim().to_lowercase().strip_prefix("0x") {
+                        if let Ok(n) = u32::from_str_radix(hex, 16) {
+                            return serde_json::json!({ "type": typ, "data": n });
+                        }
+                    }
+                }
+                return serde_json::json!({ "type": typ, "data": data });
+            }
+        }
+    }
+    serde_json::Value::Null
+}
+
+/// Query a service's configured start type (2=auto, 3=demand, 4=disabled) so we
+/// can restore it exactly. Returns None when the service isn't present.
+fn capture_service_prior(name: &str) -> Option<u32> {
+    let out = hidden_command("sc.exe").args(["qc", name]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.to_uppercase().starts_with("START_TYPE") {
+            let lower = t.to_lowercase();
+            if lower.contains("auto") {
+                return Some(2);
+            }
+            if lower.contains("demand") {
+                return Some(3);
+            }
+            if lower.contains("disabled") {
+                return Some(4);
+            }
+        }
+    }
+    None
+}
+
+/// Record the prior state of everything a boost tweak is about to change.
+/// Only the session tweak groups (power plan + reg + service) are journaled.
+fn journal_capture_cmds(app: &AppHandle, id: &str, cmds: &[Cmd]) {
+    for (prog, args) in cmds {
+        let p = prog.to_lowercase();
+        if p == "reg" && args.first().map(|s| s.as_str()) == Some("add") {
+            // reg add KEY /v NAME /t TYPE /d DATA /f
+            let key = args.get(1).cloned().unwrap_or_default();
+            let name = args
+                .iter()
+                .position(|a| a == "/v")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_default();
+            if key.is_empty() || name.is_empty() {
+                continue;
+            }
+            let prior = capture_reg_prior(&key, &name);
+            journal_add(app, JournalEntry {
+                id: format!("{id}:{name}"),
+                kind: "reg".into(),
+                key: Some(key),
+                name: Some(name),
+                target: None,
+                prior,
+            });
+        } else if p == "sc.exe" && args.first().map(|s| s.as_str()) == Some("config") {
+            let svc = args.get(1).cloned().unwrap_or_default();
+            if svc.is_empty() {
+                continue;
+            }
+            let prior = capture_service_prior(&svc)
+                .map(|n| serde_json::json!(n))
+                .unwrap_or(serde_json::Value::Null);
+            journal_add(app, JournalEntry {
+                id: format!("{id}:svc:{svc}"),
+                kind: "service".into(),
+                key: None,
+                name: Some(svc),
+                target: None,
+                prior,
+            });
+        }
+    }
+}
+
+/// Revert a single journal entry. Returns true if the entry can be dropped.
+fn revert_journal_entry(e: &JournalEntry) -> bool {
+    match e.kind.as_str() {
+        "reg" => {
+            let (Some(key), Some(name)) = (e.key.as_ref(), e.name.as_ref()) else {
+                return true;
+            };
+            if e.prior.is_null() {
+                let _ = hidden_command("reg")
+                    .args(["delete", key, "/v", name, "/f"])
+                    .status();
+            } else {
+                let typ = e.prior.get("type").and_then(|v| v.as_str()).unwrap_or("REG_DWORD");
+                let data = if let Some(n) = e.prior.get("data").and_then(|v| v.as_u64()) {
+                    format!("0x{n:x}")
+                } else {
+                    e.prior.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                };
+                let _ = hidden_command("reg")
+                    .args(["add", key, "/v", name, "/t", typ, "/d", &data, "/f"])
+                    .status();
+            }
+            true
+        }
+        "service" => {
+            let Some(name) = e.name.as_ref() else {
+                return true;
+            };
+            let start = match e.prior.as_u64() {
+                Some(2) => "auto",
+                Some(3) => "demand",
+                _ => "auto",
+            };
+            let ok = hidden_command("sc.exe")
+                .args(["config", name, &format!("start={start}")])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            ok
+        }
+        "power" => {
+            if let Some(guid) = e.prior.as_str() {
+                set_scheme(guid);
+            }
+            true
+        }
+        // Process priority is process-scoped; nothing to undo at the OS level.
+        _ => true,
+    }
+}
+
+/// On launch: if the journal has leftovers and nothing is boosting, revert them
+/// and return a human message so we can tell the user.
+fn revert_journal_on_launch(app: &AppHandle) -> Option<String> {
+    let entries = read_journal(app);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut remaining = vec![];
+    let mut reverted = 0usize;
+    for e in &entries {
+        if revert_journal_entry(e) {
+            reverted += 1;
+        } else {
+            remaining.push(e.clone());
+        }
+    }
+    let _ = write_journal(app, &remaining);
+    if reverted > 0 {
+        dlog!("journal: reverted {reverted} leftover session tweak(s) on launch");
+        Some(format!(
+            "Slipstream recovered {reverted} unfinished tweak(s) from a previous session."
+        ))
+    } else {
+        None
+    }
+}
+
+// ---------- change log ----------
+
+const CHANGE_LOG_MAX: u64 = 1_048_576; // 1 MB, then rotate to .1
+
+fn change_log_path(app: &AppHandle) -> PathBuf {
+    data_dir(app).join("change-log.txt")
+}
+
+/// Append one line to the change log (timestamp, tweak id, action, result).
+/// Rotates to `change-log.1.txt` once it exceeds 1 MB.
+fn append_change_log(app: &AppHandle, id: &str, action: &str, result: &str) {
+    let path = change_log_path(app);
+    if fs::metadata(&path).map(|m| m.len() > CHANGE_LOG_MAX).unwrap_or(false) {
+        let backup = data_dir(app).join("change-log.1.txt");
+        let _ = fs::rename(&path, &backup);
+    }
+    let line = format!("[{}] id={id} action={action} result={result}\n", now_stamp());
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 // ---------- system / process helpers ----------
 
 fn hidden_command(program: &str) -> Command {
@@ -326,12 +662,110 @@ fn set_scheme(guid_or_alias: &str) {
     dlog!("set_scheme({guid_or_alias}) -> {:?}", status.map(|s| s.success()));
 }
 
+/// Names-only process snapshot via Toolhelp32: a single system-wide handle that
+/// holds no per-process privileges and performs no per-process queries. This is
+/// the cheapest possible "what is running?" call and is what the watcher uses.
+fn snapshot_processes() -> Vec<(u32, String)> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    struct Guard(HANDLE);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(s) => Guard(s),
+        Err(_) => return out,
+    };
+    let mut entry = PROCESSENTRY32W::default();
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    unsafe {
+        if Process32FirstW(snap.0, &mut entry).is_ok() {
+            loop {
+                let name = wide_to_string(&entry.szExeFile).to_lowercase();
+                if !name.is_empty() {
+                    out.push((entry.th32ProcessID, name));
+                }
+                if Process32NextW(snap.0, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn running_process_names() -> HashSet<String> {
+    snapshot_processes().into_iter().map(|(_, n)| n).collect()
+}
+
+/// Names-only snapshot restricted to the names the caller actually cares
+/// about. The watcher only ever asks about its blocklist and watched games, so
+/// this keeps the per-tick set small instead of collecting every image name.
+fn running_names_among(wanted: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (_, name) in snapshot_processes() {
+        if wanted.contains(&name) {
+            out.insert(name);
+        }
+    }
+    out
+}
+
+/// One row of the process table, prepared once and shared by every detection
+/// pass in a single call.
+struct ProcRow {
+    pid: u32,
+    name: String, // lowercased image name, e.g. "game.exe"
+    exe: Option<PathBuf>,
+    start: u64,
+}
+
+/// Names-only snapshot plus lazily resolved details for PIDs sysinfo has never
+/// seen (and for PIDs that just died, so their entries get dropped).
+///
+/// Before this, every detection pass did two full `refresh_processes(All)`
+/// sweeps — each one opening a handle to every process on the machine — and the
+/// Basic UI polls detection every couple of seconds. Now a steady session costs
+/// one Toolhelp32 snapshot and opens no per-process handle at all.
+fn process_rows() -> Vec<ProcRow> {
+    let snap = snapshot_processes();
+    let live: HashSet<u32> = snap.iter().map(|(pid, _)| *pid).collect();
     let mut sys = process_sys();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    sys.processes()
-        .values()
-        .map(|p| p.name().to_string_lossy().to_lowercase())
+    let mut to_update: Vec<Pid> = Vec::with_capacity(8);
+    for (pid, _) in &snap {
+        let p = Pid::from_u32(*pid);
+        if !sys.processes().contains_key(&p) {
+            to_update.push(p);
+        }
+    }
+    for pid in sys.processes().keys() {
+        if !live.contains(&pid.as_u32()) {
+            // Refreshing a dead pid makes sysinfo drop it (remove_dead = true),
+            // so the shared table can't grow for the life of the session.
+            to_update.push(*pid);
+        }
+    }
+    if !to_update.is_empty() {
+        sys.refresh_processes(ProcessesToUpdate::Some(&to_update), true);
+    }
+    snap.iter()
+        .filter_map(|(pid, name)| {
+            let p = sys.processes().get(&Pid::from_u32(*pid))?;
+            Some(ProcRow {
+                pid: *pid,
+                name: name.clone(),
+                exe: p.exe().map(|x| x.to_path_buf()),
+                start: p.start_time(),
+            })
+        })
         .collect()
 }
 
@@ -462,69 +896,35 @@ fn looks_like_game(name: &str, exe: Option<&std::path::Path>) -> bool {
     false
 }
 
-#[allow(clippy::type_complexity)]
-fn running_game_processes() -> Vec<(String, Option<PathBuf>)> {
-    let mut sys = process_sys();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    sys.processes()
-        .values()
-        .map(|p| (p.name().to_string_lossy().to_string(), p.exe().map(|x| x.to_path_buf())))
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
-// Graphics-API detection (the "elegant way"): a process is game-like if it has
-// loaded a rendering DLL (d3d9/d3d11/d3d12/dxgi/opengl/vulkan). This is how
-// MSI Afterburner, RTSS and Special K spot games with zero curated list.
+// On-demand game detection.
+//
+// Detection is NOT a background module scan. When the UI asks for it (Games tab
+// visible, Rescan clicked, window shown after boot) we walk the process table
+// once. A process is game-like when its exe lives under a known store install
+// root (Steam/Epic/GOG/Xbox/…) or matches a curated title hint, AND it owns a
+// visible top-level window with nonzero size. Positive results are cached by
+// PID + process start time, so a steady game is classified only once.
 // ---------------------------------------------------------------------------
 
-const GRAPHICS_DLLS: &[&str] = &[
-    "d3d9.dll",
-    "d3d11.dll",
-    "d3d12.dll",
-    "dxgi.dll",
-    "opengl32.dll",
-    "vulkan-1.dll",
-];
+static DETECT_CACHE: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
 
-fn process_loaded_graphics_dll(pid: u32) -> Option<String> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
-    };
-
-    // RAII guard so the snapshot handle is released on every path — including
-    // the early returns below — instead of relying on a single manual close.
-    struct Snapshot(HANDLE);
-    impl Drop for Snapshot {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-
-    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) } {
-        Ok(s) => Snapshot(s),
-        Err(_) => return None,
-    };
-    let mut entry = MODULEENTRY32W::default();
-    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-    let mut found: Option<String> = None;
-    unsafe {
-        let mut first = Module32FirstW(snap.0, &mut entry).is_ok();
-        while first {
-            let name = wide_to_string(&entry.szModule);
-            let lower = name.to_lowercase();
-            if let Some(dll) = GRAPHICS_DLLS.iter().find(|d| **d == lower) {
-                found = Some(dll.to_string());
-                break;
-            }
-            first = Module32NextW(snap.0, &mut entry).is_ok();
-        }
-    }
-    found
+fn detect_cache() -> &'static Mutex<HashMap<u32, u64>> {
+    DETECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+/// Does this exe live under a known store install root? (Pure path test, no
+/// process access at all.)
+fn exe_is_store_game(exe: &std::path::Path) -> bool {
+    let lp = exe.to_string_lossy().to_lowercase().replace('/', "\\");
+    if lp.contains("\\windows\\") && !lp.contains("\\windowsapps\\") {
+        return false;
+    }
+    game_install_root_marks().iter().any(|m| lp.contains(m))
+        || lp.contains("\\steamapps\\")
+        || lp.contains("steam library")
+}
+
 
 fn wide_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
@@ -546,87 +946,65 @@ const GAME_EXCLUDE_NAMES: &[&str] = &[
     "powershell.exe", "cmd.exe", "notepad.exe", "onedrive.exe", "logioverlay.exe",
 ];
 
-fn process_has_visible_window(pid: u32) -> bool {
+/// PIDs that own at least one visible, non-empty top-level window.
+///
+/// Collected in a *single* EnumWindows pass per detection instead of one pass
+/// per candidate process, which is what the per-PID helper used to do.
+fn visible_window_pids() -> HashSet<u32> {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, WNDENUMPROC,
     };
 
-    // No ownership across the callback; use a small thread-local accumulator.
     thread_local! {
-        static PID: std::cell::Cell<u32> = std::cell::Cell::new(0);
-        static FOUND: std::cell::Cell<bool> = std::cell::Cell::new(false);
+        static SET: std::cell::RefCell<HashSet<u32>> = std::cell::RefCell::new(HashSet::new());
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> windows_core::BOOL {
-        let mut owner: u32 = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut owner));
-        let matches = PID.with(|p| p.get() == owner);
-        if matches
-            && IsWindowVisible(hwnd).as_bool()
-            && {
-                let mut rect = RECT::default();
-                GetWindowRect(hwnd, &mut rect).is_ok()
-                    && (rect.right - rect.left) > 0
-                    && (rect.bottom - rect.top) > 0
+        if IsWindowVisible(hwnd).as_bool() {
+            let mut owner: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            let mut rect = RECT::default();
+            let sized = GetWindowRect(hwnd, &mut rect).is_ok()
+                && (rect.right - rect.left) > 0
+                && (rect.bottom - rect.top) > 0;
+            if owner != 0 && sized {
+                SET.with(|s| s.borrow_mut().insert(owner));
             }
-        {
-            FOUND.with(|f| f.set(true));
-            return windows_core::BOOL(0); // stop enumerating
         }
         windows_core::BOOL(1)
     }
 
-    PID.with(|p| p.set(pid));
-    FOUND.with(|f| f.set(false));
+    SET.with(|s| s.borrow_mut().clear());
     let proc: WNDENUMPROC = Some(enum_proc);
     unsafe { let _ = EnumWindows(proc, LPARAM(0)); }
-    FOUND.with(|f| f.get())
+    SET.with(|s| s.borrow().clone())
 }
 
-/// Partitions running processes: returns (friendly stem, exe path) for every
-/// process that passes ALL THREE game-like tests:
-///   1. Loaded a graphics API DLL (d3d9/d3d11/d3d12/dxgi/opengl/vulkan),
-///   2. Has a visible top-level window with nonzero size,
-///   3. Name is not in the hardcoded exclusion list.
-fn running_graphics_processes() -> Vec<(String, String)> {
-    // Snapshot the process table under the shared lock, then release it before
-    // the per-process Win32 work (module snapshot + EnumWindows). That work is
-    // slow and would otherwise serialize every other poll behind this one.
-    let procs: Vec<(u32, String, PathBuf)> = {
-        let mut sys = process_sys();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
-        sys.processes()
-            .values()
-            .filter_map(|p| {
-                let exe = p.exe()?.to_path_buf();
-                Some((
-                    p.pid().as_u32(),
-                    p.name().to_string_lossy().to_lowercase(),
-                    exe,
-                ))
-            })
-            .collect()
-    };
+/// Returns (friendly stem, exe path) for every process that is game-like: its
+/// exe is under a store install root (or a curated title hint matches) AND it
+/// has a visible top-level window. Positive results are cached by PID + start
+/// time. Called only on demand — never from a background timer.
+fn running_graphics_processes(rows: &[ProcRow]) -> Vec<(String, String)> {
+    let live: HashSet<u32> = rows.iter().map(|r| r.pid).collect();
+    let windows = visible_window_pids();
     let mut out = vec![];
-    for (pid, pm, exe) in procs {
-        // Exclusion list (test 3).
-        if GAME_EXCLUDE_NAMES.iter().any(|n| n.to_lowercase() == pm) {
+    let mut cache = detect_cache().lock().unwrap();
+    cache.retain(|pid, _| live.contains(pid));
+    for row in rows {
+        if GAME_EXCLUDE_NAMES.iter().any(|n| *n == row.name) {
             continue;
         }
-        // Skip anything living inside Windows dirs (drivers, system apps) unless
-        // it's a known store (which lives under Program Files).
-        let lp = exe.to_string_lossy().to_lowercase().replace('/', "\\");
-        if lp.contains("\\windows\\") && !lp.contains("\\windowsapps\\") {
+        let Some(exe) = row.exe.as_ref() else {
             continue;
-        }
-        // Test 1: graphics DLL.
-        if process_loaded_graphics_dll(pid).is_none() {
-            continue;
-        }
-        // Test 2: visible top-level window.
-        if !process_has_visible_window(pid) {
-            continue;
+        };
+        // Already known to be a game (same PID, same start time).
+        if !cache.get(&row.pid).map(|s| *s == row.start).unwrap_or(false) {
+            let gameish = exe_is_store_game(exe) || looks_like_game(&row.name, Some(exe));
+            if !(gameish && windows.contains(&row.pid)) {
+                continue;
+            }
+            cache.insert(row.pid, row.start);
         }
         out.push((
             exe_file_stem(exe.to_string_lossy().as_ref()),
@@ -635,43 +1013,77 @@ fn running_graphics_processes() -> Vec<(String, String)> {
     }
     out.sort();
     out.dedup();
-    dlog!("graphics-process detection (dll+window+exclude): {} candidates", out.len());
+    dlog!("game detection (store-path+hint+window): {} candidates", out.len());
     out
 }
 
+/// Close every running blocklisted image in a *single* taskkill invocation.
+/// taskkill accepts multiple `/IM` arguments, so N hits cost one process spawn
+/// instead of N. We only pass images the snapshot already saw running.
 fn close_blocklisted(blocklist: &[String], procs: &HashSet<String>, quiet: bool) -> Vec<String> {
-    let mut closed = vec![];
+    let mut targets: Vec<String> = vec![];
     for name in blocklist {
         if procs.contains(&name.to_lowercase()) {
-            // taskkill /IM kills every process sharing that image name, which
-            // matters for multi-process apps like Discord or Chrome.
-            let status = hidden_command("taskkill")
-                .args(["/IM", name, "/F", "/T"])
-                .status();
-            let ok = status.map(|s| s.success()).unwrap_or(false);
-            if !quiet {
-                dlog!("taskkill /IM {} /F /T -> {}", name, ok);
-            }
-            if ok {
-                closed.push(name.clone());
-            }
+            targets.push(name.clone());
         } else if !quiet {
             dlog!("blocklisted {} not running, skip", name.to_lowercase());
         }
     }
-    closed
+    if targets.is_empty() {
+        return vec![];
+    }
+    let mut args: Vec<String> = vec!["/F".into(), "/T".into()];
+    for t in &targets {
+        args.push("/IM".into());
+        args.push(t.clone());
+    }
+    let ok = hidden_command("taskkill")
+        .args(&args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !quiet {
+        dlog!("taskkill {} -> {}", targets.join(", "), ok);
+    }
+    if ok {
+        targets
+    } else {
+        vec![]
+    }
 }
 
+/// Raise a single process to HIGH priority. No PowerShell, no shell: one
+/// OpenProcess(PROCESS_SET_INFORMATION) + SetPriorityClass, then close.
+fn set_priority_high_by_pid(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, SetPriorityClass, HIGH_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
+    };
+    let handle = match unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+    let ok = unsafe { SetPriorityClass(handle, HIGH_PRIORITY_CLASS).is_ok() };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok
+}
+
+/// Raise every process whose image stem matches `process_stem` to HIGH priority.
+/// Called at most once per newly-detected game PID (see watcher), so it does not
+/// run on a timer against a steady process.
 fn set_priority_high_by_name(process_stem: &str) {
-    // The one action that reaches into the game's own process. Per-game opt-in.
-    let script = format!(
-        "$p = Get-Process -Name '{}' -ErrorAction SilentlyContinue; foreach ($proc in $p) {{ $proc.PriorityClass = 'High' }}",
-        process_stem
-    );
-    let status = hidden_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .status();
-    dlog!("set_priority_high_by_name({process_stem}) -> {:?}", status.map(|s| s.success()));
+    let stem = process_stem.to_lowercase();
+    let stem = stem.strip_suffix(".exe").unwrap_or(&stem).to_string();
+    let mut any = false;
+    for (pid, image) in snapshot_processes() {
+        let image_stem = image.strip_suffix(".exe").unwrap_or(&image);
+        if image_stem == stem && set_priority_high_by_pid(pid) {
+            any = true;
+        }
+    }
+    dlog!("set_priority_high_by_name({process_stem}) matched={any}");
 }
 
 fn exe_file_name(path: &str) -> String {
@@ -1077,6 +1489,408 @@ fn revert_cmds(id: &str, exes: &[String]) -> Vec<Cmd> {
     }
 }
 
+// ---------- current system state (read-only) ----------
+//
+// Every probe here is a pure read (reg query / sc query / bcdedit /enum /
+// powercfg -query). They run only when the Current State tab is opened, never
+// on a timer, and never change anything.
+
+#[derive(Serialize, Clone)]
+struct TweakState {
+    id: String,
+    state: String,  // "applied" | "default" | "modified" | "session" | "unknown"
+    detail: String,
+}
+
+enum DefVal {
+    Dword(u32),
+    Absent,
+}
+
+fn reg_dword_value(key: &str, name: &str) -> Option<u32> {
+    let out = hidden_command("reg").args(["query", key, "/v", name]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lname = name.to_lowercase();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.to_lowercase().starts_with(&lname) {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Some(hex) = parts[2].trim().to_lowercase().strip_prefix("0x") {
+                    return u32::from_str_radix(hex, 16).ok();
+                }
+                return parts[2].parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn classify_reg(key: &str, name: &str, applied: u32, default: DefVal) -> (String, String) {
+    match reg_dword_value(key, name) {
+        Some(v) if v == applied => ("applied".into(), format!("{name} = {v} (tweaked)")),
+        Some(v) => match default {
+            DefVal::Dword(d) if v == d => ("default".into(), format!("{name} = {v} (default)")),
+            _ => ("modified".into(), format!("{name} = {v} (modified)")),
+        },
+        None => match default {
+            DefVal::Absent => ("default".into(), format!("{name} not set (default)")),
+            DefVal::Dword(_) => ("modified".into(), format!("{name} not set (expected a value)")),
+        },
+    }
+}
+
+fn combine(items: &[(String, String)]) -> (String, String) {
+    let state = if items.iter().all(|(s, _)| s == "applied") {
+        "applied"
+    } else if items.iter().all(|(s, _)| s == "default") {
+        "default"
+    } else {
+        "modified"
+    };
+    let detail = items.iter().map(|(_, d)| d.clone()).collect::<Vec<_>>().join("; ");
+    (state.into(), detail)
+}
+
+fn service_state(name: &str, applied: u32, default: u32) -> (String, String) {
+    match capture_service_prior(name) {
+        Some(v) if v == applied => ("applied".into(), format!("{name} start = {v} (tweaked)")),
+        Some(v) if v == default => ("default".into(), format!("{name} start = {v} (default)")),
+        Some(v) => ("modified".into(), format!("{name} start = {v} (modified)")),
+        None => ("unknown".into(), format!("{name} not found")),
+    }
+}
+
+fn bcd_flag(token: &str) -> Option<String> {
+    let out = hidden_command("bcdedit").args(["/enum", "{current}"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lt = token.to_lowercase();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.to_lowercase().starts_with(&lt) {
+            let val = t[token.len()..].trim().to_lowercase();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn bcd_state(token: &str, applied: &str, default: &str) -> (String, String) {
+    match bcd_flag(token) {
+        Some(v) if v == applied => ("applied".into(), format!("{token} = {v} (tweaked)")),
+        Some(v) if v == default => ("default".into(), format!("{token} = {v} (default)")),
+        Some(v) => ("modified".into(), format!("{token} = {v} (modified)")),
+        None => ("default".into(), format!("{token} not set (default)")),
+    }
+}
+
+fn powercfg_index(sub: &str, setting: &str) -> Option<u32> {
+    let out = hidden_command("powercfg")
+        .args(["-query", "SCHEME_CURRENT", sub, setting])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let t = line.trim().to_lowercase();
+        if t.starts_with("current ac power setting index") {
+            let v = t.split(':').nth(1)?.trim().to_string();
+            let hex = v.strip_prefix("0x")?;
+            return u32::from_str_radix(hex, 16).ok();
+        }
+    }
+    None
+}
+
+fn current_tweak_state(id: &str) -> TweakState {
+    let mk = |state: &str, detail: String| TweakState {
+        id: id.to_string(),
+        state: state.to_string(),
+        detail,
+    };
+    match id {
+        "dvr" => {
+            let a = classify_reg(r"HKCU\System\GameConfigStore", "GameDVR_Enabled", 0, DefVal::Dword(1));
+            let b = classify_reg(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR",
+                "AppCaptureEnabled",
+                0,
+                DefVal::Dword(1),
+            );
+            let (s, d) = combine(&[a, b]);
+            mk(&s, d)
+        }
+        "bgapps" => {
+            let (s, d) = classify_reg(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+                "GlobalUserDisabled",
+                1,
+                DefVal::Absent,
+            );
+            mk(&s, d)
+        }
+        "vfx" => {
+            let (s, d) = classify_reg(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects",
+                "VisualFXSetting",
+                2,
+                DefVal::Dword(0),
+            );
+            mk(&s, d)
+        }
+        "netthrottle" => {
+            let (s, d) = classify_reg(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+                "NetworkThrottlingIndex",
+                0xffff_ffff,
+                DefVal::Dword(10),
+            );
+            mk(&s, d)
+        }
+        "sysresp" => {
+            let (s, d) = classify_reg(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+                "SystemResponsiveness",
+                10,
+                DefVal::Dword(20),
+            );
+            mk(&s, d)
+        }
+        "pwrthrottle" => {
+            let (s, d) = classify_reg(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+                "PowerThrottlingOff",
+                1,
+                DefVal::Absent,
+            );
+            mk(&s, d)
+        }
+        "hags" => {
+            let (s, d) = classify_reg(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+                "HwSchMode",
+                2,
+                DefVal::Dword(1),
+            );
+            mk(&s, d)
+        }
+        "priority" => {
+            let (s, d) = classify_reg(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl",
+                "Win32PrioritySeparation",
+                0x1a,
+                DefVal::Dword(0x02),
+            );
+            mk(&s, d)
+        }
+        "memint" => {
+            let (s, d) = classify_reg(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+                "Enabled",
+                0,
+                DefVal::Dword(1),
+            );
+            mk(&s, d)
+        }
+        "mpo" => {
+            let (s, d) = classify_reg(
+                r"HKLM\SOFTWARE\Microsoft\Windows\Dwm",
+                "OverlayTestMode",
+                5,
+                DefVal::Absent,
+            );
+            mk(&s, d)
+        }
+        "diag" => {
+            let (s, d) = service_state("DiagTrack", 4, 3);
+            mk(&s, d)
+        }
+        "sysmain" => {
+            let (s, d) = service_state("SysMain", 4, 2);
+            mk(&s, d)
+        }
+        "dynamictick" => {
+            let (s, d) = bcd_state("disabledynamictick", "yes", "no");
+            mk(&s, d)
+        }
+        "hpet" => {
+            let (s, d) = bcd_state("useplatformclock", "no", "yes");
+            mk(&s, d)
+        }
+        "corepark" => match powercfg_index(
+            "54533251-82be-4824-96c1-47b60b740d00",
+            "0cc5b647-c1df-4637-891a-dec35c318583",
+        ) {
+            Some(100) => mk("applied", "core parking = 100 (disabled)".into()),
+            Some(5) => mk("default", "core parking = 5 (default)".into()),
+            Some(v) => mk("modified", format!("core parking = {v} (modified)")),
+            None => mk("unknown", "core parking value not readable".into()),
+        },
+        "fso" => mk("session", "per-game AppCompatFlags (only while boosting)".into()),
+        _ => mk("unknown", "no reader for this tweak".into()),
+    }
+}
+
+#[tauri::command]
+fn get_current_state() -> Vec<TweakState> {
+    dlog!("cmd get_current_state");
+    tweak_defs().iter().map(|t| current_tweak_state(t.id)).collect()
+}
+
+/// Revert every known tweak to its documented Windows default and clear the
+/// applied-tweak tracking. Heavy but explicit — the UI confirms first.
+#[tauri::command]
+fn reset_all_defaults(app: AppHandle) -> Result<Vec<TweakState>, String> {
+    dlog!("cmd reset_all_defaults");
+    let mut store = load_store(&app);
+    for t in tweak_defs() {
+        if t.id == "fso" {
+            continue;
+        }
+        let cmds = revert_cmds(t.id, &[]);
+        if !cmds.is_empty() {
+            run_tweak_cmds(&cmds, t.admin);
+            append_change_log(&app, t.id, "reset-default", "ok");
+        }
+    }
+    store.settings.applied_tweaks.clear();
+    write_store(&app, &store)?;
+    let _ = write_journal(&app, &[]);
+    Ok(tweak_defs().iter().map(|t| current_tweak_state(t.id)).collect())
+}
+
+// ---------- restore points ----------
+
+#[tauri::command]
+fn create_restore_point() -> Result<String, String> {
+    dlog!("cmd create_restore_point");
+    let script = "Checkpoint-Computer -Description 'Slipstream before tweaks' -RestorePointType 'MODIFY_SETTINGS'";
+    let out = hidden_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok("restore point created".into())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = err.trim();
+        Err(if msg.is_empty() {
+            "restore point failed (System Protection may be off, or Windows' 24h limit)".into()
+        } else {
+            format!("restore point failed: {msg}")
+        })
+    }
+}
+
+#[tauri::command]
+fn mark_restore_point_offered(app: AppHandle, offered: bool) -> Result<(), String> {
+    let mut store = load_store(&app);
+    store.settings.restore_point_offered = offered;
+    write_store(&app, &store)
+}
+
+// ---------- settings: watcher mode / safe mode ----------
+
+#[tauri::command]
+fn set_watcher_mode(app: AppHandle, mode: String) -> Result<(), String> {
+    dlog!("cmd set_watcher_mode: {mode}");
+    let m = match mode.as_str() {
+        "auto" | "window_open" | "off" => mode,
+        _ => "auto".to_string(),
+    };
+    let mut store = load_store(&app);
+    store.settings.watcher_mode = m.clone();
+    WATCHER_MODE.store(watcher_mode_code(&m), Ordering::Relaxed);
+    write_store(&app, &store)
+}
+
+#[tauri::command]
+fn set_safe_mode(app: AppHandle, on: bool) -> Result<(), String> {
+    dlog!("cmd set_safe_mode: {on}");
+    let mut store = load_store(&app);
+    store.settings.safe_mode = on;
+    write_store(&app, &store)
+}
+
+// ---------- settings export / import ----------
+
+#[tauri::command]
+async fn export_settings(app: AppHandle) -> Result<Option<String>, String> {
+    dlog!("cmd export_settings");
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name("slipstream-settings.json")
+        .add_filter("JSON", &["json"])
+        .blocking_save_file();
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let store = load_store(&app);
+    let bundle = serde_json::json!({
+        "app": "slipstream",
+        "version": 1,
+        "settings": store.settings,
+        "games": store.games,
+    });
+    let raw = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    fs::write(fp.to_string(), raw).map_err(|e| e.to_string())?;
+    Ok(Some(fp.to_string()))
+}
+
+/// Import a settings bundle. We only ever deserialize into our own structs and
+/// validate the shape — nothing from the file is executed.
+#[tauri::command]
+async fn import_settings(app: AppHandle) -> Result<Option<Store>, String> {
+    dlog!("cmd import_settings");
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter("JSON", &["json"])
+        .blocking_pick_file();
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let raw = fs::read_to_string(fp.to_string()).map_err(|e| e.to_string())?;
+    let bundle: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    if bundle.get("app").and_then(|v| v.as_str()) != Some("slipstream") {
+        return Err("not a Slipstream settings file".into());
+    }
+    let mut store = load_store(&app);
+    if let Some(s) = bundle.get("settings") {
+        if let Ok(mut parsed) = serde_json::from_value::<Settings>(s.clone()) {
+            if !matches!(parsed.watcher_mode.as_str(), "auto" | "window_open" | "off") {
+                parsed.watcher_mode = default_watcher_mode();
+            }
+            parsed.blocklist.truncate(500);
+            store.settings = parsed;
+        }
+    }
+    if let Some(g) = bundle.get("games") {
+        if let Ok(mut parsed) = serde_json::from_value::<Vec<GameEntry>>(g.clone()) {
+            parsed.truncate(1000);
+            store.games = parsed;
+        }
+    }
+    write_store(&app, &store)?;
+    DEBUG_LOGGING.store(store.settings.debug_logging, Ordering::Relaxed);
+    WATCHER_MODE.store(
+        watcher_mode_code(&store.settings.watcher_mode),
+        Ordering::Relaxed,
+    );
+    Ok(Some(store))
+}
+
 fn run_cmds_here(cmds: &[Cmd]) -> bool {
     let mut ok = true;
     for (prog, args) in cmds {
@@ -1157,11 +1971,27 @@ fn boost_tweak_ids(settings: &Settings) -> Vec<String> {
         .collect()
 }
 
+fn journal_remove_prefix(app: &AppHandle, prefix: &str) {
+    let mut entries = read_journal(app);
+    let before = entries.len();
+    entries.retain(|e| !e.id.starts_with(prefix));
+    if entries.len() != before {
+        let _ = write_journal(app, &entries);
+    }
+}
+
 /// Apply every enabled per-boost tweak. Returns the tweak ids actually applied
 /// (admin tweaks are skipped when the process is not elevated, because the
 /// auto-runas spark at game-start would be annoying — user toggles those
 /// deliberately in Settings).
-fn apply_enabled_boost_tweaks(settings: &Settings, exes: &[String]) -> Vec<String> {
+///
+/// In safe mode no tweak is applied at all: the boost is limited to the power
+/// plan + blocklist, which the watcher handles separately.
+fn apply_enabled_boost_tweaks(app: &AppHandle, settings: &Settings, exes: &[String]) -> Vec<String> {
+    if settings.safe_mode {
+        dlog!("safe mode: skipping all boost tweaks (power plan + blocklist only)");
+        return vec![];
+    }
     let elevated = is_elevated();
     let mut applied = vec![];
     for id in boost_tweak_ids(settings) {
@@ -1172,7 +2002,12 @@ fn apply_enabled_boost_tweaks(settings: &Settings, exes: &[String]) -> Vec<Strin
             dlog!("boost tweak {id} needs admin, skipping (not elevated)");
             continue;
         }
-        if run_tweak_cmds(&cmds, def.admin) {
+        // Record the prior value of everything we're about to change so a crash
+        // mid-boost can be recovered on next launch.
+        journal_capture_cmds(app, &id, &cmds);
+        let ok = run_tweak_cmds(&cmds, def.admin);
+        append_change_log(app, &id, "apply", if ok { "ok" } else { "failed" });
+        if ok {
             applied.push(id);
         }
     }
@@ -1180,7 +2015,7 @@ fn apply_enabled_boost_tweaks(settings: &Settings, exes: &[String]) -> Vec<Strin
     applied
 }
 
-fn revert_applied_boost_tweaks(applied: &[String], exes: &[String]) {
+fn revert_applied_boost_tweaks(app: &AppHandle, applied: &[String], exes: &[String]) {
     let elevated = is_elevated();
     for id in applied {
         let def = tweak_defs().into_iter().find(|t| t.id == id);
@@ -1190,7 +2025,10 @@ fn revert_applied_boost_tweaks(applied: &[String], exes: &[String]) {
             dlog!("boost tweak {id} admin revert skipped (not elevated)");
             continue;
         }
-        run_tweak_cmds(&cmds, def.admin);
+        let ok = run_tweak_cmds(&cmds, def.admin);
+        append_change_log(app, id, "revert", if ok { "ok" } else { "failed" });
+        // Each entry is dropped only once its revert has run.
+        journal_remove_prefix(app, &format!("{id}:"));
     }
 }
 
@@ -1595,6 +2433,10 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<Store, String> {
     let mut store = load_store(&app);
     store.settings = settings;
     DEBUG_LOGGING.store(store.settings.debug_logging, Ordering::Relaxed);
+    WATCHER_MODE.store(
+        watcher_mode_code(&store.settings.watcher_mode),
+        Ordering::Relaxed,
+    );
     write_store(&app, &store)?;
     Ok(store)
 }
@@ -1806,25 +2648,36 @@ fn detect_game_processes(app: AppHandle) -> Vec<GameEntry> {
         .map(|s| s.to_lowercase())
         .collect();
 
-    let procs = running_game_processes();
+    let rows = process_rows();
     let mut out: Vec<GameEntry> = vec![];
     let mut seen_names: HashSet<String> = HashSet::new();
-    for (name, exe) in procs {
-        if !looks_like_game(&name, exe.as_deref()) {
+    for row in &rows {
+        if !looks_like_game(&row.name, row.exe.as_deref()) {
             continue;
         }
-        let key = name.to_lowercase();
+        let key = row.name.to_lowercase();
         if dismissed.contains(&key) || seen_names.contains(&key) {
             continue;
         }
-        let path = exe
+        let path = row
+            .exe
+            .as_ref()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| name.clone());
+            .unwrap_or_else(|| row.name.clone());
         if known_paths.contains(&path.to_lowercase()) {
             continue;
         }
-        seen_names.insert(key.clone());
-        out.push(new_game_entry(path, &name, "detected"));
+        // Keep the exe's original casing for the display name; `row.name` is
+        // lowercased for matching only.
+        let display = row
+            .exe
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| row.name.clone());
+        seen_names.insert(key);
+        out.push(new_game_entry(path, &display, "detected"));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     dlog!("detect_game_processes: {} candidates", out.len());
@@ -1917,8 +2770,13 @@ fn apply_permanent_tweak(app: AppHandle, id: String) -> Result<Vec<TweakView>, S
     if def.group != "permanent" {
         return Err(format!("{id} is not a permanent tweak"));
     }
+    if store.settings.safe_mode {
+        return Err("safe mode is on: permanent tweaks are disabled".into());
+    }
     let cmds = apply_cmds(&id, &[]);
-    if !run_tweak_cmds(&cmds, def.admin) {
+    let ok = run_tweak_cmds(&cmds, def.admin);
+    append_change_log(&app, &id, "apply-permanent", if ok { "ok" } else { "failed" });
+    if !ok {
         return Err(format!("{id} failed to apply (permission or command error)"));
     }
     if !store.settings.applied_tweaks.iter().any(|t| *t == id) {
@@ -1938,7 +2796,9 @@ fn revert_permanent_tweak(app: AppHandle, id: String) -> Result<Vec<TweakView>, 
         return Err(format!("unknown tweak {id}"));
     };
     let cmds = revert_cmds(&id, &[]);
-    if !run_tweak_cmds(&cmds, def.admin) {
+    let ok = run_tweak_cmds(&cmds, def.admin);
+    append_change_log(&app, &id, "revert-permanent", if ok { "ok" } else { "failed" });
+    if !ok {
         return Err(format!("{id} failed to revert (permission denied or command error)"));
     }
     store.settings.applied_tweaks.retain(|x| *x != id);
@@ -1953,6 +2813,10 @@ struct StatusPayload {
     running: Vec<String>, // ids of games currently running & watched
     boosted: bool,
     closed_processes: Vec<String>,
+    // A manual (Basic-style) boost is active. The UI uses this so Basic and the
+    // Advanced Games strip always show the same boost state, including after a
+    // window close/reopen.
+    basic_active: bool,
 }
 
 fn status_payload(state: &SharedState) -> StatusPayload {
@@ -1961,6 +2825,7 @@ fn status_payload(state: &SharedState) -> StatusPayload {
         running: s.running_game_ids.clone(),
         boosted: s.boosted(),
         closed_processes: s.closed_processes.clone(),
+        basic_active: s.basic_active,
     }
 }
 
@@ -1981,7 +2846,11 @@ impl RuntimeState {
 /// revert on exit, so Basic mode changes nothing permanently.
 const BASIC_BOOST_TWEAKS: &[&str] = &["fso", "dvr", "bgapps", "vfx", "netthrottle", "sysresp", "pwrthrottle"];
 
-fn apply_basic_tweaks(exes: &[String]) -> Vec<String> {
+fn apply_basic_tweaks(app: &AppHandle, exes: &[String], safe_mode: bool) -> Vec<String> {
+    if safe_mode {
+        dlog!("safe mode: skipping all basic tweaks (power plan + blocklist only)");
+        return vec![];
+    }
     let elevated = is_elevated();
     let mut applied = vec![];
     for id in BASIC_BOOST_TWEAKS {
@@ -1993,7 +2862,10 @@ fn apply_basic_tweaks(exes: &[String]) -> Vec<String> {
             dlog!("basic tweak {id} needs admin, skipping (not elevated)");
             continue;
         }
-        if run_tweak_cmds(&cmds, def.admin) {
+        journal_capture_cmds(app, id, &cmds);
+        let ok = run_tweak_cmds(&cmds, def.admin);
+        append_change_log(app, id, "apply", if ok { "ok" } else { "failed" });
+        if ok {
             applied.push(id.to_string());
         }
     }
@@ -2211,6 +3083,17 @@ fn nice_game_name(stem: &str) -> String {
         .join(" ")
 }
 
+// Recently computed detection result. The Basic UI polls detection every ~2s,
+// and opening the Games tab or refocusing the window can fire again right
+// behind it; sharing one result for a short window avoids stacking duplicate
+// process scans (and duplicate IPC payloads).
+static DETECT_RESULT: OnceLock<Mutex<Option<(Instant, Vec<DetectedGame>)>>> = OnceLock::new();
+const DETECT_RESULT_TTL: Duration = Duration::from_millis(900);
+
+fn detect_result_cache() -> &'static Mutex<Option<(Instant, Vec<DetectedGame>)>> {
+    DETECT_RESULT.get_or_init(|| Mutex::new(None))
+}
+
 /// Any running process that looks like a game. Two independent signals:
 ///
 ///   1. Graphics-API detection (loaded d3d/vulkan/opengl DLL) — the elegant
@@ -2220,7 +3103,16 @@ fn nice_game_name(stem: &str) -> String {
 /// Both are filtered for obvious non-games (browsers, OS helpers).
 #[tauri::command]
 fn detect_running_games() -> Vec<DetectedGame> {
+    {
+        let cached = detect_result_cache().lock().unwrap();
+        if let Some((at, list)) = cached.as_ref() {
+            if at.elapsed() < DETECT_RESULT_TTL {
+                return list.clone();
+            }
+        }
+    }
     dlog!("cmd detect_running_games");
+    let rows = process_rows();
     let mut out = vec![];
     let mut seen = HashSet::new();
 
@@ -2232,24 +3124,27 @@ fn detect_running_games() -> Vec<DetectedGame> {
     };
 
     // Primary: graphics-API detection.
-    for (stem, exe) in running_graphics_processes() {
+    for (stem, exe) in running_graphics_processes(&rows) {
         push(nice_game_name(&stem), exe, "graphics");
     }
 
     // Fallback: heuristic for processes whose DLL list we couldn't snapshot
     // (access denied) but that clearly match a known game or store root.
-    for (name, exe) in running_game_processes() {
-        if !looks_like_game(&name, exe.as_deref()) {
+    for row in &rows {
+        if !looks_like_game(&row.name, row.exe.as_deref()) {
             continue;
         }
-        let path = exe
+        let path = row
+            .exe
+            .as_ref()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| name.clone());
+            .unwrap_or_else(|| row.name.clone());
         push(nice_game_name(&exe_file_stem(&path)), path, "heuristic");
     }
 
     out.sort_by(|a, b| a.name.cmp(&b.name));
     dlog!("cmd detect_running_games: {} found", out.len());
+    *detect_result_cache().lock().unwrap() = Some((Instant::now(), out.clone()));
     out
 }
 
@@ -2270,12 +3165,31 @@ fn start_basic_boost(
     let prior = if want_power {
         let p = capture_active_scheme();
         set_scheme("SCHEME_MIN");
+        if let Some(ref guid) = p {
+            journal_add(
+                &app,
+                JournalEntry {
+                    id: "power_plan".into(),
+                    kind: "power".into(),
+                    key: None,
+                    name: None,
+                    target: None,
+                    prior: serde_json::json!(guid),
+                },
+            );
+        }
         p
     } else {
         None
     };
 
-    let procs = running_process_names();
+    let wanted: HashSet<String> = store
+        .settings
+        .blocklist
+        .iter()
+        .map(|b| b.to_lowercase())
+        .collect();
+    let procs = running_names_among(&wanted);
     let closed = if store.settings.close_background {
         close_blocklisted(&store.settings.blocklist, &procs, false)
     } else {
@@ -2288,7 +3202,7 @@ fn start_basic_boost(
             set_priority_high_by_name(&exe_file_stem(exe));
         }
     }
-    let tweaks = apply_basic_tweaks(&exes);
+    let tweaks = apply_basic_tweaks(&app, &exes, store.settings.safe_mode);
 
     // Free up standby RAM once at launch (one-time flush, no revert needed).
     if store.settings.purge_standby {
@@ -2345,7 +3259,16 @@ fn watcher_tick(app: &AppHandle, state: &SharedState) {
         return;
     }
 
-    let procs = running_process_names();
+    // Only ask the process list about the images we care about instead of
+    // collecting a set of every running image on the machine every tick.
+    let mut wanted: HashSet<String> = HashSet::new();
+    for g in &watched {
+        wanted.insert(exe_file_name(&g.exe_path));
+    }
+    for b in &store.settings.blocklist {
+        wanted.insert(b.to_lowercase());
+    }
+    let procs = running_names_among(&wanted);
     let running: Vec<GameEntry> = watched
         .iter()
         .filter(|g| procs.contains(&exe_file_name(&g.exe_path)))
@@ -2404,6 +3327,19 @@ fn watcher_tick(app: &AppHandle, state: &SharedState) {
         let prior_scheme = if want_power {
             let prior = capture_active_scheme();
             set_scheme("SCHEME_MIN");
+            if let Some(ref guid) = prior {
+                journal_add(
+                    app,
+                    JournalEntry {
+                        id: "power_plan".into(),
+                        kind: "power".into(),
+                        key: None,
+                        name: None,
+                        target: None,
+                        prior: serde_json::json!(guid),
+                    },
+                );
+            }
             prior
         } else {
             None
@@ -2424,18 +3360,10 @@ fn watcher_tick(app: &AppHandle, state: &SharedState) {
         // Apply the user's per-boost Windows tweaks (A-group); fso gets each
         // running game's exe so its AppCompatFlags entry targets the game.
         let exes: Vec<String> = running.iter().map(|g| g.exe_path.clone()).collect();
-        let boost_applied = apply_enabled_boost_tweaks(&store.settings, &exes);
+        let boost_applied = apply_enabled_boost_tweaks(app, &store.settings, &exes);
 
-        // Free up standby RAM once when a boost engages (one-time flush, no revert).
-        if store.settings.purge_standby {
-            if is_elevated() {
-                purge_standby_list();
-            } else {
-                dlog!("watcher: standby RAM purge needs admin, skipping (not elevated)");
-            }
-        } else {
-            dlog!("watcher: standby RAM purge disabled in settings");
-        }
+        // NOTE: standby RAM purge is intentionally NOT part of the watcher
+        // boost. It is a one-time manual action (Basic Run / Free RAM button).
 
         {
             let mut s = state.lock().unwrap();
@@ -2499,11 +3427,14 @@ fn do_restore(app: &AppHandle, state: &SharedState) {
     if let Some(guid) = prior {
         dlog!("restoring power scheme {guid}");
         set_scheme(&guid);
+        journal_remove(app, "power_plan");
     }
     if !boost_applied.is_empty() {
         dlog!("restoring boost tweaks: {boost_applied:?}");
-        revert_applied_boost_tweaks(&boost_applied, &boost_exes);
+        revert_applied_boost_tweaks(app, &boost_applied, &boost_exes);
     }
+    // Nothing is boosting now; if the journal is somehow non-empty beyond the
+    // entries we just cleared, leave it for next-launch recovery.
     emit_status(app, state);
 }
 
@@ -2516,6 +3447,7 @@ fn restore_now(app: AppHandle, state: State<SharedState>) -> Result<StatusPayloa
         running: s.running_game_ids.clone(),
         boosted: s.boosted(),
         closed_processes: s.closed_processes.clone(),
+        basic_active: s.basic_active,
     })
 }
 
@@ -2526,6 +3458,7 @@ fn get_status(state: State<SharedState>) -> StatusPayload {
         running: s.running_game_ids.clone(),
         boosted: s.boosted(),
         closed_processes: s.closed_processes.clone(),
+        basic_active: s.basic_active,
     }
 }
 
@@ -2563,29 +3496,51 @@ async fn pick_icon(app: AppHandle) -> Option<String> {
 
 // ---------- admin elevation ----------
 
-/// Public true: whether the current process runs with an elevated token.
+/// Whether the current process runs with an elevated token.
+///
+/// This used to shell out to PowerShell, which cost a full process spawn
+/// (~100 MB transient commit, hundreds of ms) on startup, on every boost,
+/// every restore and every "Free RAM" click. The token check below is a
+/// handful of syscalls, and the answer cannot change for a running process,
+/// so it is computed once and cached.
 fn is_elevated() -> bool {
-    let script = r#"(New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"#;
-    let out = hidden_command("powershell")
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-WindowStyle")
-        .arg("Hidden")
-        .arg("-Command")
-        .arg(script)
-        .output();
-    match out {
-        Ok(o) => {
-            let text = String::from_utf8_lossy(&o.stdout).to_lowercase();
-            let ok = text.contains("true");
-            dlog!("elevation check -> {}", if ok { "yes" } else { "no" });
-            ok
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(elevation_probe)
+}
+
+#[cfg(target_os = "windows")]
+fn elevation_probe() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE(std::ptr::null_mut());
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            dlog!("elevation check: OpenProcessToken failed");
+            return false;
         }
-        Err(e) => {
-            dlog!("elevation check failed: {e}");
-            false
-        }
+        let mut info = TOKEN_ELEVATION::default();
+        let mut needed = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut info as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        let elevated = ok && info.TokenIsElevated != 0;
+        dlog!("elevation check -> {}", if elevated { "yes" } else { "no" });
+        elevated
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn elevation_probe() -> bool {
+    false
 }
 
 /// If not already elevated, relaunch this same exe with a UAC prompt and then
@@ -2647,6 +3602,89 @@ fn get_ui_state(app: AppHandle) -> (bool, String) {
     (is_elevated(), log_file().display().to_string())
 }
 
+#[tauri::command]
+fn get_change_log_path(app: AppHandle) -> String {
+    change_log_path(&app).display().to_string()
+}
+
+/// Attach the "close destroys the window" behaviour. Destroying (not hiding)
+/// the window is what lets WebView2 fully unload and give its memory back; the
+/// app stays alive afterwards in the tray.
+fn attach_close_handler(win: &tauri::WebviewWindow) {
+    let w = win.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            WINDOW_OPEN.store(false, Ordering::SeqCst);
+            let _ = w.destroy();
+        }
+    });
+}
+
+/// Recreate the main window from the tray after it was destroyed on close.
+fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let win = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Slipstream")
+    .inner_size(1100.0, 760.0)
+    .min_inner_size(1100.0, 760.0)
+    .max_inner_size(1100.0, 760.0)
+    .resizable(false)
+    .center()
+    .decorations(false)
+    .build()?;
+    WINDOW_OPEN.store(true, Ordering::SeqCst);
+    attach_close_handler(&win);
+    Ok(win)
+}
+
+fn show_or_create_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    } else if let Err(e) = create_main_window(app) {
+        dlog!("failed to recreate main window: {e}");
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+
+    let open_i = MenuItem::with_id(app, "open", "Open Slipstream", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_i, &quit_i])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .tooltip("Slipstream")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_or_create_main(app),
+            "quit" => {
+                QUITTING.store(true, Ordering::SeqCst);
+                SHUTDOWN.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::DoubleClick { .. } = event {
+                show_or_create_main(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     // Panic hook so crashes are captured in the debug log too.
     std::panic::set_hook(Box::new(|info| {
@@ -2671,7 +3709,8 @@ fn main() {
     }
 
     let state: SharedState = Arc::new(Mutex::new(RuntimeState::default()));
-    tauri::Builder::default()
+    let watcher_state = state.clone();
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage::<SharedState>(state.clone())
         .invoke_handler(tauri::generate_handler![
@@ -2691,9 +3730,18 @@ fn main() {
             set_boost_tweak,
             apply_permanent_tweak,
             revert_permanent_tweak,
+            get_current_state,
+            reset_all_defaults,
+            create_restore_point,
+            mark_restore_point_offered,
+            set_watcher_mode,
+            set_safe_mode,
+            export_settings,
+            import_settings,
             get_game_icon,
             request_elevation,
             get_ui_state,
+            get_change_log_path,
             list_running_processes,
             restore_now,
             get_status,
@@ -2717,31 +3765,60 @@ fn main() {
         .setup(move |app| {
             let _ = APP_HANDLE.set(app.handle().clone());
             let app = app.handle().clone();
-            let state = state.clone();
-            // Closing the main window must terminate the whole app (including
-            // the hidden/closed toa.sh console window), not leave it running.
+
+            // The config-defined "main" window already exists here: wire its
+            // close-to-destroy handler and mark it open.
             if let Some(win) = app.get_webview_window("main") {
-                win.on_window_event(|e| {
-                    if matches!(e, tauri::WindowEvent::CloseRequested { .. }) {
-                        // Signal the watcher loop to stop, then force the exit
-                        // so the hidden toa.sh console window dies with us.
-                        SHUTDOWN.store(true, Ordering::SeqCst);
-                        std::process::exit(0);
-                    }
-                });
+                WINDOW_OPEN.store(true, Ordering::SeqCst);
+                attach_close_handler(&win);
             }
+
+            if let Err(e) = build_tray(&app) {
+                dlog!("tray init failed: {e}");
+            }
+
+            // Recover any session tweak that a crash/force-kill left applied.
+            if let Some(msg) = revert_journal_on_launch(&app) {
+                let _ = app.emit("slipstream://notice", msg);
+            }
+
+            // One long-lived watcher thread. It wakes every 5s and does only a
+            // names-only process snapshot, and only when the watcher policy
+            // allows it. In "off" it does no work at all — the policy comes
+            // from an atomic, so a disabled/closed-window watcher does not
+            // re-read store.json 12 times a minute just to check.
+            WATCHER_MODE.store(
+                watcher_mode_code(&load_store(&app).settings.watcher_mode),
+                Ordering::Relaxed,
+            );
+            let st = watcher_state.clone();
             std::thread::spawn(move || loop {
                 if SHUTDOWN.load(Ordering::SeqCst) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(2000));
+                std::thread::sleep(Duration::from_millis(5000));
                 if SHUTDOWN.load(Ordering::SeqCst) {
                     break;
                 }
-                watcher_tick(&app, &state);
+                match WATCHER_MODE.load(Ordering::Relaxed) {
+                    WATCHER_OFF => continue,
+                    WATCHER_WINDOW_OPEN if !WINDOW_OPEN.load(Ordering::SeqCst) => continue,
+                    _ => {}
+                }
+                watcher_tick(&app, &st);
             });
             Ok(())
-        })
-        .run(tauri::generate_context!())
+        });
+
+    let app = builder
+        .build(tauri::generate_context!())
         .expect("error while running slipstream");
+    app.run(|_app, event| {
+        // Keep running when the last window closes; quit only from the tray.
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if !QUITTING.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
 }
