@@ -58,8 +58,32 @@ if you don't believe me.
   not on a timer.
 
 
-You can tag me in posts with your screenshots and ill add some to this:
-<img width="1100" height="760" alt="image" src="https://github.com/user-attachments/assets/877ef486-6e21-4406-91c5-85eeef579990" />
+## Screenshots
+
+Every shot uses the built-in orange theme, at the window's real size of
+1100×760.
+
+### Basic — one click
+
+![Basic screen, idle: a full-width Boost bar and the game library](docs/screenshots/01-basic-idle.png)
+
+![Basic screen while boosting: the bar turns into STOP and the state tag reads Boosting](docs/screenshots/02-basic-boosting.png)
+
+![Basic screen with a game detected running](docs/screenshots/06-basic-game-running.png)
+
+![Basic screen with the Basic / Advanced switch hidden from the top bar](docs/screenshots/07-basic-mode-switch-hidden.png)
+
+### Advanced
+
+![Advanced Games tab with the manual boost strip while a boost is running](docs/screenshots/03-advanced-games-boosting.png)
+
+### Settings
+
+![Settings, Look: the six themes and the interface mode row](docs/screenshots/04-settings-look.png)
+
+![Settings, Always close: the blocklist with per-app switches](docs/screenshots/05-settings-blocklist.png)
+
+You can tag me in posts with your own screenshots and I'll add some here.
 
 ---
 
