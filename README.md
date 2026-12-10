@@ -62,13 +62,7 @@ if you don't believe me.
 
 ### Basic — one click
 
-![Basic screen, idle: a full-width Boost bar and the game library](docs/screenshots/01-basic-idle.png)
-
-![Basic screen while boosting: the bar turns into STOP and the state tag reads Boosting](docs/screenshots/02-basic-boosting.png)
-
-![Basic screen with a game detected running](docs/screenshots/06-basic-game-running.png)
-
-![Basic screen with the Basic / Advanced switch hidden from the top bar](docs/screenshots/07-basic-mode-switch-hidden.png)
+![Basic screen: one Boost bar and the game library](docs/screenshots/01-basic-idle.png)
 
 ### Advanced
 
