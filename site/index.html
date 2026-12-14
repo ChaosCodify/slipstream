@@ -158,6 +158,15 @@
   .shot { box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); }
   code { background: #151821; border-color: rgba(255, 255, 255, 0.09); }
   .brand img { display: block; border-radius: 6px; }
+  /* The comparison table: three columns, the Slipstream side a step brighter. */
+  table.compare { font-size: 15px; }
+  .compare th { width: auto; }
+  .compare thead th { color: #ffffff; font-weight: 700; padding-bottom: 8px; }
+  .compare thead th:last-child { color: #ff7030; }
+  .compare tbody th { width: 40%; color: #9aa0b3; font-weight: 600; }
+  .compare td { color: #c9cdd9; }
+  .compare .win { color: #ffffff; font-weight: 600; }
+
   @media (max-width: 820px) {
     .hero { padding-top: 40px; }
     .hero .wrap { grid-template-columns: 1fr; gap: 30px; }
@@ -253,22 +262,6 @@
     </div>
   </section>
 
-  <section id="compare">
-    <div class="wrap">
-      <h2>Against the one it copies</h2>
-      <p class="sub">Slipstream is not affiliated with Razer. It is an independent build, written to do the one job without the rest.</p>
-      <table>
-        <tr><th></th><td><strong>Razer Cortex</strong></td></tr>
-        <tr><th>Account</th><td>Razer: required. Slipstream: none.</td></tr>
-        <tr><th>Telemetry</th><td>Razer: on. Slipstream: none, and you can read the source.</td></tr>
-        <tr><th>Open source</th><td>Razer: no. Slipstream: yes, GPL-3.0.</td></tr>
-        <tr><th>Launches or touches the game</th><td>Razer: yes. Slipstream: no, it only watches.</td></tr>
-        <tr><th>Bundled extras</th><td>Razer: yes. Slipstream: none.</td></tr>
-        <tr><th>Works offline</th><td>Razer: no. Slipstream: yes.</td></tr>
-      </table>
-    </div>
-  </section>
-
   <section id="shots">
     <div class="wrap">
       <h2>How it looks</h2>
@@ -286,6 +279,26 @@
     </div>
   </section>
 
+  <section id="compare">
+    <div class="wrap">
+      <h2>How it compares</h2>
+      <p class="sub">The same job, done by two programs. One of them asks you to sign in first.</p>
+      <table class="compare">
+        <thead>
+          <tr><th></th><th>Razer Cortex</th><th>Slipstream</th></tr>
+        </thead>
+        <tbody>
+          <tr><th>Account</th><td>Required</td><td class="win">None</td></tr>
+          <tr><th>Telemetry</th><td>On</td><td class="win">None: read the source</td></tr>
+          <tr><th>Open source</th><td>No</td><td class="win">Yes, GPL-3.0</td></tr>
+          <tr><th>Launches or touches the game</th><td>Yes</td><td class="win">No: it only watches</td></tr>
+          <tr><th>Bundled extras</th><td>Yes</td><td class="win">None</td></tr>
+          <tr><th>Works offline</th><td>No</td><td class="win">Yes</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <section id="limits">
     <div class="wrap honest">
       <h2>The honest list</h2>
@@ -293,7 +306,6 @@
         <li><strong>Windows only.</strong> Windows 10 or 11, 64-bit. There is no Linux or Mac build.</li>
         <li><strong>It stops other programs taking the machine.</strong> It does not make your game faster by itself.</li>
         <li><strong>Closing an app can lose unsaved work.</strong> Save before you boost, and keep the list short.</li>
-        <li><strong>Not affiliated with Razer.</strong> “Razer” and “Razer Cortex” belong to Razer Inc.</li>
         <li><strong>It is a small beta project (0.4.1).</strong> Some parts still change.</li>
         <li><strong>A few tweaks need administrator rights.</strong> Windows will ask when a boost changes a system setting.</li>
       </ul>
@@ -317,7 +329,7 @@
 
 <footer>
   <div class="wrap">
-    <span>Slipstream 0.4.1 — GPL-3.0 licence. No telemetry in the app.</span>
+    <span>Slipstream 0.4.1 — GPL-3.0 licence. Not affiliated with Razer. No telemetry in the app.</span>
     <span>Built with AI help. A person set the goals and checked the result. <a href="https://github.com/ChaosCodify/slipstream">Source code on GitHub</a> · <a href="https://ko-fi.com/chaoscodify">Tip on Ko-fi</a>.</span>
   </div>
 </footer>
