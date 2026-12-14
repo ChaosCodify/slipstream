@@ -23,17 +23,17 @@
 <meta name="twitter:image" content="https://chaoscodify.github.io/slipstream/img/card-1280x640.png" />
 <style>
   :root {
-    --ink: #17262e;
-    --teal: #2c6280;
-    --teal-dark: #234f68;
-    --cream: #f5efe1;
-    --paper: #fbf8f1;
-    --card: #ffffff;
-    --muted: #5b6f7a;
-    --line: #e4dbc9;
-    --radius: 14px;
-    --font: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
-    --mono: "Consolas", "SF Mono", "Menlo", monospace;
+    --ink: #ffffff;
+    --teal: #ff7030;
+    --teal-dark: #c94a12;
+    --cream: #242937;
+    --paper: #0e1016;
+    --card: #1a1d27;
+    --muted: #9aa0b3;
+    --line: rgba(255, 255, 255, 0.09);
+    --radius: 3px;
+    --font: "Motiva Sans", Arial, "Segoe UI", system-ui, sans-serif;
+    --mono: "Cascadia Mono", "Consolas", "Courier New", monospace;
   }
   * { box-sizing: border-box; }
   html { scroll-behavior: smooth; }
@@ -57,7 +57,7 @@
 
   header {
     position: sticky; top: 0; z-index: 10;
-    background: rgba(251, 248, 241, 0.92);
+    background: rgba(14, 16, 22, 0.92);
     backdrop-filter: blur(8px);
     border-bottom: 1px solid var(--line);
   }
@@ -143,6 +143,21 @@
   footer { border-top: 1px solid var(--line); padding: 26px 0 40px; font-size: 14px; color: var(--muted); }
   footer .wrap { display: flex; gap: 18px; flex-wrap: wrap; justify-content: space-between; }
 
+  /* Slipstream's own default theme: dark navy, orange accent, 3 px corners. */
+  h1, h2, .card h3, .stat b, strong, th, .gallery figcaption { color: #ffffff; }
+  body { color: #c9cdd9; }
+  .lede, .sub, .note, footer { color: #9aa0b3; }
+  .btn-main { background: linear-gradient(#ff7030, #c94a12); color: #0b141d; }
+  .btn-main:hover { background: linear-gradient(#ff8a3c, #ff7030); }
+  .btn-alt { background: linear-gradient(#333a4c, #222735); color: #e8eaf2; border-color: rgba(255, 255, 255, 0.14); }
+  .btn-alt:hover { border-color: #ff8a3c; }
+  nav a.top-try { background: linear-gradient(#ff7030, #c94a12); color: #0b141d; }
+  nav a.top-try:hover { background: linear-gradient(#ff8a3c, #ff7030); }
+  .pill { color: #ff8a3c; border-color: rgba(255, 255, 255, 0.09); }
+  .honest ul, .honest li { color: #c9cdd9; }
+  .shot { box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); }
+  code { background: #151821; border-color: rgba(255, 255, 255, 0.09); }
+  .brand svg rect { fill: #ff7030; }
   @media (max-width: 820px) {
     .hero { padding-top: 40px; }
     .hero .wrap { grid-template-columns: 1fr; gap: 30px; }
