@@ -204,6 +204,22 @@
 
           <section class="settings-group">
             <div class="group-head">
+              <h2 class="group-title">Updates</h2>
+              <p class="group-sub">No telemetry. The only network call is this check to api.github.com, and only when you turn it on or click Check now.</p>
+            </div>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggleCheckUpdates" />
+              <span>Check GitHub for updates on start</span>
+            </label>
+            <span class="tweak-eff">Off by default. Sends no account, ID or usage data.</span>
+            <div class="add-row">
+              <button id="checkUpdatesBtn" class="btn ghost small">Check now</button>
+            </div>
+            <p class="section-hint" id="updateStatus"></p>
+          </section>
+
+          <section class="settings-group">
+            <div class="group-head">
               <h2 class="group-title">When a game is running</h2>
               <p class="group-sub">Global defaults. Each game can override them from its own options.</p>
             </div>
@@ -387,7 +403,7 @@
           </section>
         </div>
 
-        <p class="support-line">Free, offline and ad-free. <a id="supportLink" href="https://ko-fi.com/chaoscodify" target="_blank" rel="noopener noreferrer">Buy me a coffee</a></p>
+        <p class="support-line">Free, offline and ad-free. <a id="supportLink" href="https://ko-fi.com/chaoscodify" target="_blank" rel="noopener noreferrer">Buy me a coffee</a> · <a id="bugLink" href="https://github.com/ChaosCodify/slipstream/issues/new" target="_blank" rel="noopener noreferrer">Report a bug</a></p>
         <div class="settings-foot">
           <span class="settings-foot-note">Everything above saves as you change it. This re-saves the controls on screen.</span>
           <button id="saveSettingsBtn" class="btn ghost small">Save settings</button>

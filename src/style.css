@@ -1705,6 +1705,10 @@ input[type="text"]:focus { outline: none; border-color: var(--line-hi); box-shad
 }
 
 /* ---------- notice toast ---------- */
+.notice-toast a,
+#updateStatus a { color: var(--accent); text-decoration: underline; }
+#updateStatus:empty { display: none; }
+
 .notice-toast {
   position: fixed;
   bottom: 18px;

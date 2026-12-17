@@ -340,7 +340,12 @@ function renderHome() {
   );
   const all = [
     ...basicDetected.map((g) => ({ ...g, running: true })),
-    ...library.map((g) => ({ name: g.name, exe_path: g.exe_path, running: false })),
+    ...library.map((g) => ({
+      name: g.name,
+      exe_path: g.exe_path,
+      custom_icon: g.custom_icon || "",
+      running: false,
+    })),
   ];
 
   // This runs from a 2s poller. Rebuilding the list (and re-resolving every
@@ -349,7 +354,7 @@ function renderHome() {
   const sig = JSON.stringify([
     basicRunning,
     basicSelected,
-    all.map((g) => [g.exe_path.toLowerCase(), g.name, !!g.running]),
+    all.map((g) => [g.exe_path.toLowerCase(), g.name, !!g.running, g.custom_icon || ""]),
   ]);
   if (sig === homeSig) return;
   homeSig = sig;
@@ -378,6 +383,7 @@ function renderHome() {
       <span class="hg-check">${key === basicSelected ? "✓" : ""}</span>
     `;
     item.querySelector(".hg-icon img").dataset.exe = key;
+    if (g.custom_icon) item.querySelector(".hg-icon img").dataset.icon = g.custom_icon;
     item.addEventListener("click", () => {
       basicSelected = key;
       renderHome();
@@ -418,18 +424,21 @@ function renderHomeEffects() {
 function loadHomeIcons() {
   document.querySelectorAll(".hg-icon img[data-exe]").forEach((img) => {
     const exe = img.dataset.exe;
+    const icon = img.dataset.icon || "";
     delete img.dataset.exe;
-    if (gameIconCache.has(exe)) {
-      img.src = gameIconCache.get(exe) || "";
+    if (img.dataset.icon) delete img.dataset.icon;
+    const key = icon ? exe + "\u0001" + icon : exe;
+    if (gameIconCache.has(key)) {
+      img.src = gameIconCache.get(key) || "";
       return;
     }
-    invoke("get_game_icon", { exePath: exe, iconPath: null })
+    invoke("get_game_icon", { exePath: exe, iconPath: icon || null })
       .then((url) => {
-        gameIconCache.set(exe, url || "");
+        gameIconCache.set(key, url || "");
         img.src = url || "";
       })
       .catch(() => {
-        gameIconCache.set(exe, "");
+        gameIconCache.set(key, "");
         img.src = "";
       });
   });
@@ -1688,6 +1697,7 @@ document.getElementById("detectDismissBtn").addEventListener("click", () => {
 // ---------- safety & recovery controls ----------
 function syncSettingsControls() {
   document.getElementById("toggleDebugLogging").checked = !!store.settings.debug_logging;
+  document.getElementById("toggleCheckUpdates").checked = !!store.settings.check_updates;
   setDebugLogging(store.settings.debug_logging);
   document.getElementById("togglePowerPlan").checked = !!store.settings.boost_power_plan;
   document.getElementById("togglePriority").checked = !!store.settings.boost_priority;
@@ -1892,6 +1902,14 @@ async function boot() {
 
   refreshSteamPicker().catch((e) => jslog("error", `refreshSteamPicker failed: ${e}`));
   refreshDetect().catch((e) => jslog("error", `refreshDetect at boot failed: ${e}`));
+  try {
+    const v = await window.__TAURI__.app.getVersion();
+    if (v) APP_VERSION = v;
+  } catch (_) {}
+  // Opt-in update check: one request at start, only when the user turned it on.
+  if (store.settings.check_updates) {
+    checkForUpdates(false).then((rel) => { if (rel) showUpdateNotice(rel); }).catch(() => {});
+  }
   // No background detect timer: detection re-runs on demand (Games tab opened,
   // window shown, rescan button) — never on a poll.
 
@@ -1961,17 +1979,118 @@ async function checkInpoutx64() {
   }
 }
 
-// ---------- support link ----------
-const supportLink = document.getElementById("supportLink");
-if (supportLink) {
-  supportLink.addEventListener("click", async (e) => {
-    e.preventDefault();
-    const url = supportLink.href;
-    try {
-      await invoke("plugin:shell|open", { path: url });
-    } catch (_) {
-      try { window.open(url, "_blank", "noopener"); } catch (_) {}
+// ---------- updates (opt-in, no telemetry) ----------
+// Fallback only: boot() replaces this with the real app version, so a
+// release bump never leaves a stale number here.
+let APP_VERSION = "0.4.2";
+const RELEASES_API = "https://api.github.com/repos/ChaosCodify/slipstream/releases/latest";
+
+function compareVersions(a, b) {
+  const pa = String(a).replace(/^v/, "").split(".").map(Number);
+  const pb = String(b).replace(/^v/, "").split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff) return diff;
+  }
+  return 0;
+}
+
+async function fetchLatestRelease() {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 12000);
+  try {
+    const res = await fetch(RELEASES_API, {
+      headers: { Accept: "application/vnd.github+json" },
+      signal: ctl.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const version = String(data.tag_name || "").replace(/^v/, "");
+    const url = String(data.html_url || "");
+    if (!version || !url.startsWith("https://github.com/ChaosCodify/slipstream/releases/")) {
+      throw new Error("Bad release data");
     }
+    return { version, url };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function openReleasePage(url) {
+  try {
+    await invoke("plugin:shell|open", { path: url });
+  } catch (_) {
+    try { window.open(url, "_blank", "noopener"); } catch (_) {}
+  }
+}
+
+function appendReleaseLink(el, version, url) {
+  el.textContent = "";
+  const a = document.createElement("a");
+  a.href = url;
+  a.textContent = "open release page";
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.addEventListener("click", (e) => {
+    e.preventDefault();
+    openReleasePage(url);
+  });
+  el.append(`Update ${version} available — `, a);
+}
+
+async function checkForUpdates(manual) {
+  const statusEl = document.getElementById("updateStatus");
+  if (manual && statusEl) statusEl.textContent = "Checking…";
+  try {
+    const rel = await fetchLatestRelease();
+    if (compareVersions(rel.version, APP_VERSION) > 0) {
+      if (manual && statusEl) appendReleaseLink(statusEl, rel.version, rel.url);
+      return rel;
+    }
+    if (manual && statusEl) statusEl.textContent = `Slipstream ${APP_VERSION} is up to date.`;
+  } catch (e) {
+    jslog("error", `update check failed: ${e}`);
+    if (manual && statusEl) statusEl.textContent = "Could not check for updates. Check your connection and try again.";
+  }
+  return null;
+}
+
+function showUpdateNotice(rel) {
+  const toast = document.getElementById("noticeToast");
+  if (!toast) return;
+  appendReleaseLink(toast, rel.version, rel.url);
+  toast.hidden = false;
+  clearTimeout(showNotice._t);
+  showNotice._t = setTimeout(() => { toast.hidden = true; }, 12000);
+}
+
+const checkUpdatesCb = document.getElementById("toggleCheckUpdates");
+if (checkUpdatesCb) {
+  checkUpdatesCb.addEventListener("change", async () => {
+    store.settings.check_updates = checkUpdatesCb.checked;
+    try {
+      store = await invoke("save_settings", { settings: store.settings });
+    } catch (e) {
+      jslog("error", `save check_updates failed: ${e}`);
+    }
+  });
+}
+const checkUpdatesBtn = document.getElementById("checkUpdatesBtn");
+if (checkUpdatesBtn) {
+  checkUpdatesBtn.addEventListener("click", async () => {
+    checkUpdatesBtn.disabled = true;
+    await checkForUpdates(true);
+    checkUpdatesBtn.disabled = false;
+  });
+}
+
+// ---------- support and bug report links ----------
+for (const id of ["supportLink", "bugLink"]) {
+  const link = document.getElementById(id);
+  if (!link) continue;
+  link.addEventListener("click", (e) => {
+    e.preventDefault();
+    openReleasePage(link.href);
   });
 }
 

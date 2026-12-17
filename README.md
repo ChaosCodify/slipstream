@@ -7,6 +7,8 @@
 
 An open-source, telemetry-free alternative to Razer Cortex, for Windows.
 
+Found a bug? [Report it on GitHub](https://github.com/ChaosCodify/slipstream/issues/new).
+
 ## Download
 
 Windows 10 or 11, 64-bit.
@@ -33,8 +35,10 @@ It never launches the game and never touches the game's process directly — it
 only watches from outside. That's on purpose: touching the game process is the
 kind of thing that gets flagged by anti-cheat, so this just doesn't do that.
 
-No internet calls anywhere in this thing. Go check `main.rs` yourself if you
-don't believe me.
+No telemetry, no account. The only network request is the optional update
+check: off by default, and it only asks GitHub (`api.github.com`) for the
+latest release when you turn it on or click Check now. Go check `main.rs`
+and `main.js` yourself if you don't believe me.
 
 Windows only. Fork it, break it, fix it — that's the point.
 

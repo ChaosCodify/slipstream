@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -233,6 +233,10 @@ struct Settings {
     // re-prompt before every permanent tweak.
     #[serde(default)]
     restore_point_offered: bool,
+    // Opt-in: ask GitHub for the latest release on start. Off by default;
+    // sends no account, ID or usage data.
+    #[serde(default)]
+    check_updates: bool,
 }
 
 fn default_ui_mode() -> String {
@@ -285,6 +289,7 @@ impl Default for Settings {
             watcher_mode: default_watcher_mode(),
             safe_mode: false,
             restore_point_offered: false,
+            check_updates: false,
         }
     }
 }
@@ -2240,6 +2245,192 @@ fn find_exes_in_dir(dir: &PathBuf, depth: u8) -> Vec<PathBuf> {
     out
 }
 
+// ---------- game name cards ----------
+//
+// Every Windows exe can carry a "name card" (Explorer → Properties →
+// Details): Product name, File description, Company. Reading it is one
+// local Win32 call and needs no network or database.
+
+unsafe fn version_string_for(buf: &[u8], lang: u16, cp: u16, key: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::VerQueryValueW;
+    let sub: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    if VerQueryValueW(
+        buf.as_ptr() as *const core::ffi::c_void,
+        PCWSTR(sub.as_ptr()),
+        &mut ptr,
+        &mut len,
+    )
+    .as_bool()
+        && !ptr.is_null()
+        && len > 0
+    {
+        let units = (len as usize).saturating_sub(1);
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, units));
+        let s = s.trim().trim_end_matches('\0').trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// Reads one string from an exe's version resource, e.g. "FileDescription"
+/// or "ProductName". Returns None for exes that carry no card.
+fn version_info_string(path: &Path, key: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut handle = 0u32;
+        let size = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut handle));
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            size,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        // Translations tell which (language, code page) pair the strings sit under.
+        let tr_key: Vec<u16> = "\\VarFileInfo\\Translation"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut tr_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut tr_len = 0u32;
+        let mut pairs: Vec<(u16, u16)> = Vec::new();
+        if VerQueryValueW(
+            buf.as_ptr() as *const core::ffi::c_void,
+            PCWSTR(tr_key.as_ptr()),
+            &mut tr_ptr,
+            &mut tr_len,
+        )
+        .as_bool()
+            && !tr_ptr.is_null()
+            && tr_len >= 4
+        {
+            let p = tr_ptr as *const u16;
+            for i in 0..(tr_len as usize / 4) {
+                pairs.push((*p.add(i * 2), *p.add(i * 2 + 1)));
+            }
+        }
+        pairs.push((0x0409, 0x04b0));
+        pairs.push((0x0409, 0x04e4));
+        for (lang, cp) in pairs {
+            if let Some(s) = version_string_for(&buf, lang, cp, key) {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+/// True if a card string is worth showing as a game title.
+fn useful_name(name: &str, stem_lower: &str) -> bool {
+    let n = name.trim();
+    if n.len() < 2 || n.len() > 70 {
+        return false;
+    }
+    let l = n.to_lowercase();
+    if l == stem_lower || l == format!("{stem_lower}.exe") || l.ends_with(".exe") {
+        return false;
+    }
+    if l.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return false;
+    }
+    const GENERIC: &[&str] = &[
+        "game", "application", "app", "launcher", "play", "setup", "installer",
+        "uninstall", "client", "test", "demo", "engine", "unreal engine", "unity",
+        "unity crash handler", "shipping", "project", "windows game",
+    ];
+    !GENERIC.contains(&l.as_str())
+}
+
+/// The exe's own name: FileDescription (the usual title), then ProductName.
+fn exe_display_name(path: &Path) -> Option<String> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    for key in ["FileDescription", "ProductName"] {
+        if let Some(v) = version_info_string(path, key) {
+            if useful_name(&v, &stem) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Install folder name, unless it is one of the generic container names
+/// (picking "Games" or "common" as a title tells the user nothing).
+fn folder_name_hint(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?.trim().to_string();
+    if name.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return None;
+    }
+    let l = name.to_lowercase();
+    const GENERIC: &[&str] = &[
+        "games", "game", "steam", "steamapps", "common", "program files",
+        "program files (x86)", "xboxgames", "epic games", "gog games", "launcher",
+        "binaries", "bin", "win64", "win32", "desktop",
+    ];
+    if GENERIC.contains(&l.as_str()) {
+        return None;
+    }
+    Some(name)
+}
+
+fn generic_exe_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "game"
+            | "launcher"
+            | "start"
+            | "play"
+            | "client"
+            | "app"
+            | "run"
+            | "main"
+            | "start_protected_game"
+            | "game-win64-shipping"
+            | "game_win64_shipping"
+            | "shipping"
+    )
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn reads_windows_exe_name_card() {
+        let p = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        assert_eq!(
+            super::version_info_string(p, "FileDescription").as_deref(),
+            Some("Notepad")
+        );
+    }
+}
+
 fn score_exe(path: &PathBuf, hint_lower: &str) -> i32 {
     let stem = path
         .file_stem()
@@ -2302,7 +2493,24 @@ async fn scan_steam_games() -> Vec<GameEntry> {
                 let exe = find_exe_in_dir(&game_dir, &name, 4)
                     .or_else(|| find_exe_in_dir(&game_dir, &installdir, 4));
                 if let Some(exe) = exe {
-                    out.push(new_game_entry(exe.to_string_lossy().to_string(), &name, "steam"));
+                    let mut entry =
+                        new_game_entry(exe.to_string_lossy().to_string(), &name, "steam");
+                    // Steam already keeps the real library icon on disk, keyed by
+                    // app id. Use it when present instead of the exe's embedded icon.
+                    let appid = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_prefix("appmanifest_"));
+                    if let Some(appid) = appid {
+                        let icon = root
+                            .join("appcache")
+                            .join("librarycache")
+                            .join(format!("{appid}_icon.jpg"));
+                        if icon.is_file() {
+                            entry.custom_icon = Some(icon.to_string_lossy().to_string());
+                        }
+                    }
+                    out.push(entry);
                 }
             }
         }
@@ -2340,28 +2548,65 @@ async fn scan_folder(folder: String) -> Vec<GameEntry> {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string();
+    let hint_lower = hint.to_lowercase();
+    let folder_name = folder_name_hint(&dir);
     let exes = find_exes_in_dir(&dir, 3);
-    // Prefer the exe that best matches the folder name.
-    let mut scored: Vec<(i32, PathBuf)> = exes
+    // Prefer the exe that best matches the folder name, or whose own name
+    // card agrees with it.
+    let mut scored: Vec<(i32, PathBuf, Option<String>)> = exes
         .iter()
         .cloned()
-        .map(|p| (score_exe(&p, &hint.to_lowercase()), p))
+        .map(|p| {
+            let info_name = exe_display_name(&p);
+            let mut score = score_exe(&p, &hint_lower);
+            if let Some(n) = &info_name {
+                let nl = n.to_lowercase();
+                if !hint_lower.is_empty()
+                    && (hint_lower.contains(&nl) || nl.contains(&hint_lower))
+                {
+                    score += 50;
+                }
+            }
+            (score, p, info_name)
+        })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0));
-    // Dedupe by file stem so we don't offer launcher + game exe of the same game.
-    // Name each candidate after its own exe stem, not the folder, so the
-    // list actually tells you what game each entry is.
+    // Dedupe by file stem and by final title so we don't offer launcher +
+    // game exe of the same game.
     let mut seen = HashSet::new();
+    let mut seen_names = HashSet::new();
     let mut out = vec![];
-    for (_, path) in scored {
-        let stem = exe_file_stem(&path.to_string_lossy());
-        if seen.insert(stem.clone()) {
-            out.push(new_game_entry(
-                path.to_string_lossy().to_string(),
-                &stem,
-                "custom",
-            ));
+    for (_, path, info_name) in scored {
+        let raw = PathBuf::from(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let stem = raw.to_lowercase();
+        if !seen.insert(stem.clone()) {
+            continue;
         }
+        // Name priority: the exe's own name card, then the install folder
+        // name for generic exes ("Game", "Launcher", stem == folder), then
+        // the filename.
+        let name = match info_name {
+            Some(n) => n,
+            None if folder_name.is_some()
+                && (generic_exe_stem(&stem)
+                    || stem == hint_lower.replace(' ', "")) =>
+            {
+                folder_name.clone().unwrap_or_else(|| raw.clone())
+            }
+            None => raw.clone(),
+        };
+        if !seen_names.insert(name.to_lowercase()) {
+            continue;
+        }
+        out.push(new_game_entry(
+            path.to_string_lossy().to_string(),
+            &name,
+            "custom",
+        ));
     }
     out.truncate(20);
     dlog!("scan_folder: {} candidates", out.len());

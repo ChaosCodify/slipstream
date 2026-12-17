@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Slipstream — more game performance, no account</title>
-<meta name="description" content="Slipstream is a free, open-source game booster for Windows. It raises your power plan and closes background apps while a game runs, then puts everything back. No account, no telemetry, no internet calls." />
+<meta name="description" content="Slipstream is a free, open-source game booster for Windows. It raises your power plan and closes background apps while a game runs, then puts everything back. No account, no telemetry, and the optional update check is off by default." />
 <meta name="theme-color" content="#2c6280" />
 <link rel="icon" href="./img/icon.png" sizes="any" />
 <meta property="og:type" content="website" />
@@ -203,7 +203,7 @@
         <p class="lede">
           Pick the games you play. When one starts, Slipstream raises your power plan and
           closes the background apps you listed. When it stops, everything goes back.
-          No account. No telemetry. No internet calls in the app.
+          No account. No telemetry. The optional update check is off by default.
         </p>
         <div class="buttons">
           <a class="btn btn-main" href="https://github.com/ChaosCodify/slipstream/releases/download/v0.4.2/Slipstream_0.4.2_portable.exe">
@@ -220,7 +220,7 @@
           Tip the maker on Ko-fi
         </a>
         <p class="note">The portable file adds no registry keys and no Start menu entry. Settings go in <code>%APPDATA%\dev.local.slipstream</code>.</p>
-        <p class="note">Free and open source, GPL-3.0. <a href="https://github.com/ChaosCodify/slipstream">Read the source</a> — the “no internet calls” claim is there to check.</p>
+        <p class="note">Free and open source, GPL-3.0. <a href="https://github.com/ChaosCodify/slipstream">Read the source</a> — no telemetry, and the only network call is the optional update check.</p>
         <p class="note"><strong>Made with AI help.</strong> A person set the goals and tested the result. Keep a copy of work you care about.</p>
       </div>
       <figure class="shot">
@@ -251,8 +251,8 @@
           <p>Every change is written to a journal first, so a crash mid-boost still gets undone on the next start.</p>
         </div>
         <div class="card">
-          <h3>No network at all</h3>
-          <p>No update check, no analytics, no login. Turn the network off and every part of the app still works.</p>
+          <h3>No telemetry, no network by default</h3>
+          <p>No analytics, no login. The optional update check is off by default and only asks GitHub for the latest release if you turn it on. Turn the network off and every other part works.</p>
         </div>
         <div class="card">
           <h3>Light in the tray</h3>
@@ -320,7 +320,7 @@
         <tr><th>System</th><td>64-bit Windows 10 or Windows 11</td></tr>
         <tr><th>Disk</th><td>3.6 MB portable, or about 8 MB installed</td></tr>
         <tr><th>Memory</th><td>Small. The window unloads when you close it</td></tr>
-        <tr><th>Network</th><td>None. The app makes no calls</td></tr>
+        <tr><th>Network</th><td>None by default. Only the optional update check asks GitHub for the latest release</td></tr>
         <tr><th>Account</th><td>None</td></tr>
       </table>
     </div>
@@ -330,7 +330,7 @@
 <footer>
   <div class="wrap">
     <span>Slipstream 0.4.2 — GPL-3.0 licence. Not affiliated with Razer. No telemetry in the app.</span>
-    <span>Built with AI help. A person set the goals and checked the result. <a href="https://github.com/ChaosCodify/slipstream">Source code on GitHub</a> · <a href="https://ko-fi.com/chaoscodify">Tip on Ko-fi</a>.</span>
+    <span>Built with AI help. A person set the goals and checked the result. <a href="https://github.com/ChaosCodify/slipstream">Source code on GitHub</a> · <a href="https://ko-fi.com/chaoscodify">Tip on Ko-fi</a> · <a href="https://github.com/ChaosCodify/slipstream/issues/new">Report a bug</a>.</span>
   </div>
 </footer>
 
