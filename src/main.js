@@ -1961,4 +1961,18 @@ async function checkInpoutx64() {
   }
 }
 
+// ---------- support link ----------
+const supportLink = document.getElementById("supportLink");
+if (supportLink) {
+  supportLink.addEventListener("click", async (e) => {
+    e.preventDefault();
+    const url = supportLink.href;
+    try {
+      await invoke("plugin:shell|open", { path: url });
+    } catch (_) {
+      try { window.open(url, "_blank", "noopener"); } catch (_) {}
+    }
+  });
+}
+
 boot();

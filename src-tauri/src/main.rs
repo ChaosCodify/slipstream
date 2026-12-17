@@ -3712,6 +3712,7 @@ fn main() {
     let watcher_state = state.clone();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_shell::init())
         .manage::<SharedState>(state.clone())
         .invoke_handler(tauri::generate_handler![
             scan_steam_games,
