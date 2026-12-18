@@ -1982,7 +1982,7 @@ async function checkInpoutx64() {
 // ---------- updates (opt-in, no telemetry) ----------
 // Fallback only: boot() replaces this with the real app version, so a
 // release bump never leaves a stale number here.
-let APP_VERSION = "0.4.2";
+let APP_VERSION = "0.4.3";
 const RELEASES_API = "https://api.github.com/repos/ChaosCodify/slipstream/releases/latest";
 
 function compareVersions(a, b) {

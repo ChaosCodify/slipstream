@@ -15,9 +15,9 @@ Windows 10 or 11, 64-bit.
 
 | File | What it is |
 | --- | --- |
-| [Slipstream_0.4.2_portable.exe](https://github.com/ChaosCodify/slipstream/releases/download/v0.4.2/Slipstream_0.4.2_portable.exe) | Portable. One file, no install. Put it anywhere and run it. |
-| [Slipstream_0.4.2_x64-setup.exe](https://github.com/ChaosCodify/slipstream/releases/download/v0.4.2/Slipstream_0.4.2_x64-setup.exe) | Installer. Adds a Start menu entry. |
-| [Slipstream_0.4.2_x64_en-US.msi](https://github.com/ChaosCodify/slipstream/releases/download/v0.4.2/Slipstream_0.4.2_x64_en-US.msi) | MSI package, for managed installs. |
+| [Slipstream_0.4.3_portable.exe](https://github.com/ChaosCodify/slipstream/releases/download/v0.4.3/Slipstream_0.4.3_portable.exe) | Portable. One file, no install. Put it anywhere and run it. |
+| [Slipstream_0.4.3_x64-setup.exe](https://github.com/ChaosCodify/slipstream/releases/download/v0.4.3/Slipstream_0.4.3_x64-setup.exe) | Installer. Adds a Start menu entry. |
+| [Slipstream_0.4.3_x64_en-US.msi](https://github.com/ChaosCodify/slipstream/releases/download/v0.4.3/Slipstream_0.4.3_x64_en-US.msi) | MSI package, for managed installs. |
 
 The portable file adds no registry keys and no Start menu entry. It keeps its
 settings in `%APPDATA%\dev.local.slipstream`, and the debug log sits next to the
